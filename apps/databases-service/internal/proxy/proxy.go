@@ -31,6 +31,7 @@ type Proxy struct {
 	mongoListener net.Listener
 
 	redisManager *RedisPortManager
+	pgCancels    pgCancelRegistry
 
 	activeConns     sync.WaitGroup
 	activeListeners atomic.Int32
