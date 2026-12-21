@@ -19,9 +19,9 @@ import (
 type DockerProvisioner struct {
 	client *docker.Client
 
-	// tempLimitSettled records containers whose PostgreSQL temp file limit has
+	// postgresSettled records containers whose PostgreSQL server settings have
 	// been confirmed, so the periodic sweep does not exec into them again.
-	tempLimitSettled sync.Map
+	postgresSettled sync.Map
 }
 
 // DatabaseConfig contains configuration for a new database
@@ -383,48 +383,70 @@ func (p *DockerProvisioner) EnforceLimits(ctx context.Context, containerID strin
 	if cfg.Type != DatabaseType_POSTGRESQL || inspect.Config == nil {
 		return changed, nil
 	}
-	if commandSetsTempFileLimit(inspect.Config.Cmd) {
-		return changed, nil
-	}
 	if inspect.State == nil || !inspect.State.Running {
-		// The setting lives in the data directory and needs a running server.
-		// The next sweep after the database starts applies it.
+		// The settings live in the data directory and need a running server.
+		// The next sweep after the database starts applies them.
 		return changed, nil
 	}
-	if _, settled := p.tempLimitSettled.Load(containerID); settled {
+	if _, settled := p.postgresSettled.Load(containerID); settled {
 		return changed, nil
 	}
-	set, err := p.ensurePostgresTempFileLimit(ctx, containerID, containerEnvValue(inspect.Config.Env, "POSTGRES_USER"), postgresTempFileLimitKB(cfg.DiskBytes))
+	tempLimitKB := int64(0)
+	if !commandSetsTempFileLimit(inspect.Config.Cmd) {
+		tempLimitKB = postgresTempFileLimitKB(cfg.DiskBytes)
+	}
+	set, err := p.ensurePostgresGuards(ctx, containerID, containerEnvValue(inspect.Config.Env, "POSTGRES_USER"), tempLimitKB)
 	if err != nil {
 		return changed, err
 	}
-	p.tempLimitSettled.Store(containerID, struct{}{})
+	p.postgresSettled.Store(containerID, struct{}{})
 	return changed || set, nil
 }
 
-// ensurePostgresTempFileLimit bounds temporary files on a server that still
-// runs with PostgreSQL's unlimited default. A limit that is already set, for
-// example a tighter one chosen by an operator, is left alone.
-func (p *DockerProvisioner) ensurePostgresTempFileLimit(ctx context.Context, containerID, superuser string, limitKB int64) (bool, error) {
+// postgresClientCheckInterval is how often a busy backend checks that its
+// client is still connected. PostgreSQL does not check by default, so a query
+// whose client timed out and disconnected keeps running to completion while
+// the client retries on a new connection.
+const postgresClientCheckInterval = "10s"
+
+// ensurePostgresGuards applies server settings that keep one database from
+// exhausting the node. Only PostgreSQL's unguarded defaults are replaced; a
+// value that is already set, for example a tighter one chosen by an operator,
+// is left alone. A tempLimitKB of zero leaves the temp file limit untouched.
+func (p *DockerProvisioner) ensurePostgresGuards(ctx context.Context, containerID, superuser string, tempLimitKB int64) (bool, error) {
 	if superuser == "" {
 		superuser = "postgres"
 	}
 	psql := []string{"psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", superuser, "-d", "postgres"}
-
-	current, err := p.client.ContainerExecRun(ctx, containerID, append(append([]string{}, psql...), "-c", "SHOW temp_file_limit"))
-	if err != nil {
-		return false, fmt.Errorf("failed to read temp_file_limit: %w", err)
+	show := func(setting string) (string, error) {
+		value, err := p.client.ContainerExecRun(ctx, containerID, append(append([]string{}, psql...), "-c", "SHOW "+setting))
+		return strings.TrimSpace(value), err
 	}
-	if strings.TrimSpace(current) != "-1" {
+
+	var statements []string
+	if tempLimitKB > 0 {
+		current, err := show("temp_file_limit")
+		if err != nil {
+			return false, fmt.Errorf("failed to read temp_file_limit: %w", err)
+		}
+		if current == "-1" {
+			statements = append(statements, fmt.Sprintf("ALTER SYSTEM SET temp_file_limit = '%dkB'", tempLimitKB))
+		}
+	}
+	// Servers before PostgreSQL 14 do not have the setting and report an error.
+	if current, err := show("client_connection_check_interval"); err == nil && current == "0" {
+		statements = append(statements, fmt.Sprintf("ALTER SYSTEM SET client_connection_check_interval = '%s'", postgresClientCheckInterval))
+	}
+	if len(statements) == 0 {
 		return false, nil
 	}
 
-	_, err = p.client.ContainerExecRun(ctx, containerID, append(append([]string{}, psql...),
-		"-c", fmt.Sprintf("ALTER SYSTEM SET temp_file_limit = '%dkB'", limitKB),
-		"-c", "SELECT pg_reload_conf()",
-	))
-	if err != nil {
-		return false, fmt.Errorf("failed to set temp_file_limit: %w", err)
+	args := append([]string{}, psql...)
+	for _, statement := range append(statements, "SELECT pg_reload_conf()") {
+		args = append(args, "-c", statement)
+	}
+	if _, err := p.client.ContainerExecRun(ctx, containerID, args); err != nil {
+		return false, fmt.Errorf("failed to apply server settings: %w", err)
 	}
 	return true, nil
 }

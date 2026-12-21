@@ -4,6 +4,7 @@
 #   1. Journal retention large enough to investigate an incident the next day.
 #   2. docker-stall-recorder: captures diagnostics when the Docker API stalls.
 #   3. Hourly reaper for leaked storage-measurement helper containers.
+#   4. Reaper for containers that outlived their Swarm task.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +17,7 @@ fi
 
 install -m 755 "$SCRIPT_DIR/docker-stall-recorder.sh" /usr/local/sbin/docker-stall-recorder
 install -m 755 "$SCRIPT_DIR/reap-storage-helpers.sh" /usr/local/sbin/obiente-reap-helpers
+install -m 755 "$SCRIPT_DIR/reap-orphan-tasks.sh" /usr/local/sbin/obiente-reap-orphans
 
 mkdir -p /etc/systemd/journald.conf.d
 cat > /etc/systemd/journald.conf.d/00-size-cap.conf <<EOF
@@ -66,10 +68,34 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+cat > /etc/systemd/system/obiente-reap-orphans.service <<'EOF'
+[Unit]
+Description=Stop containers that outlived their Swarm task
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/obiente-reap-orphans --apply
+EOF
+
+cat > /etc/systemd/system/obiente-reap-orphans.timer <<'EOF'
+[Unit]
+Description=Regular cleanup of containers that outlived their Swarm task
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+EOF
+
 systemctl daemon-reload
 systemctl restart systemd-journald
 systemctl enable --now docker-stall-recorder.service
 systemctl restart docker-stall-recorder.service
 systemctl enable --now obiente-reap-helpers.timer
+systemctl enable --now obiente-reap-orphans.timer
 
-echo "installed: journal cap $JOURNAL_MAX_USE, docker-stall-recorder, obiente-reap-helpers.timer"
+echo "installed: journal cap $JOURNAL_MAX_USE, docker-stall-recorder, obiente-reap-helpers.timer, obiente-reap-orphans.timer"
