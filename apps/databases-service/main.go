@@ -111,6 +111,7 @@ func main() {
 
 	if mode.controlPlane {
 		databaseService.StartBackupWorker(shutdownCtx)
+		databaseService.StartLimitEnforcer(shutdownCtx)
 		// Register the control-plane RPCs only on the node-local owner task.
 		databasesPath, databasesHandler := databasesv1connect.NewDatabaseServiceHandler(
 			databaseService,

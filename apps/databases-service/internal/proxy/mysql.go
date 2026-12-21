@@ -220,7 +220,13 @@ func readMySQLHandshakeResponse(conn net.Conn) (string, string, []byte, uint32, 
 	if err != nil {
 		return "", "", nil, 0, err
 	}
+	return parseMySQLHandshakeResponse(data)
+}
 
+// parseMySQLHandshakeResponse parses a HandshakeResponse41 payload. The payload
+// comes straight from an unauthenticated client, so every offset is checked
+// against the packet length before it is used.
+func parseMySQLHandshakeResponse(data []byte) (string, string, []byte, uint32, error) {
 	if len(data) < 32 {
 		return "", "", nil, 0, fmt.Errorf("handshake response too short")
 	}
@@ -245,25 +251,25 @@ func readMySQLHandshakeResponse(conn net.Conn) (string, string, []byte, uint32, 
 	for usernameEnd < len(data) && data[usernameEnd] != 0 {
 		usernameEnd++
 	}
+	if usernameEnd >= len(data) {
+		return "", "", nil, 0, fmt.Errorf("handshake response username is not terminated")
+	}
 	username := string(data[pos:usernameEnd])
 	pos = usernameEnd + 1
 
 	// Auth data
 	var authData []byte
-	if clientFlags&clientPluginAuthLenData != 0 {
+	if clientFlags&(clientPluginAuthLenData|clientSecureConnection) != 0 {
+		if pos >= len(data) {
+			return "", "", nil, 0, fmt.Errorf("handshake response is missing auth data")
+		}
 		authLen := int(data[pos])
 		pos++
-		if pos+authLen <= len(data) {
-			authData = data[pos : pos+authLen]
-			pos += authLen
+		if pos+authLen > len(data) {
+			return "", "", nil, 0, fmt.Errorf("handshake response auth data is truncated")
 		}
-	} else if clientFlags&clientSecureConnection != 0 {
-		authLen := int(data[pos])
-		pos++
-		if pos+authLen <= len(data) {
-			authData = data[pos : pos+authLen]
-			pos += authLen
-		}
+		authData = data[pos : pos+authLen]
+		pos += authLen
 	} else {
 		// Null-terminated auth
 		authEnd := pos
