@@ -177,6 +177,10 @@ func (m *CrashLoopMonitor) detect(ctx context.Context) ([]crashLoop, int, error)
 		if service.Spec.Labels["cloud.obiente.managed"] != "true" || deploymentID == "" {
 			continue
 		}
+		// A job is meant to run to completion, so its finished tasks are not failed starts.
+		if service.Spec.Mode.ReplicatedJob != nil || service.Spec.Mode.GlobalJob != nil {
+			continue
+		}
 		existing[service.ID] = true
 		deployments[deploymentID] = true
 		failures, lastErr, looping := m.tracker.observe(service.ID, byService[service.ID], now)

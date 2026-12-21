@@ -208,6 +208,24 @@ func TestCrashLoopMonitorStopsAndNotifiesOnlyTheLoopingDeployment(t *testing.T) 
 	}
 }
 
+func TestCrashLoopMonitorLeavesJobsAlone(t *testing.T) {
+	docker := &fakeSwarm{}
+	docker.addDeployment("batch", true, 9)
+	docker.addDeployment("everywhere", true, 9)
+	docker.services[0].Spec.Mode.ReplicatedJob = &swarm.ReplicatedJob{}
+	docker.services[1].Spec.Mode.GlobalJob = &swarm.GlobalJob{}
+	for i := range docker.tasks {
+		docker.tasks[i].Status.State = swarm.TaskStateComplete
+		docker.tasks[i].Status.Err = ""
+	}
+	stopper := &fakeStopper{}
+	var notified []crashLoop
+	testCrashLoopMonitor(docker, stopper, &notified).sweep()
+	if len(stopper.stopped) != 0 || len(notified) != 0 {
+		t.Fatalf("a job that ran to completion was treated as a crash loop: stopped=%v", stopper.stopped)
+	}
+}
+
 func TestCrashLoopMonitorDoesNotNotifyWhenTheStopWasRefused(t *testing.T) {
 	docker := &fakeSwarm{}
 	docker.addDeployment("redeploying", true, 5)
