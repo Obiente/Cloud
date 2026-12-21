@@ -330,7 +330,10 @@ func (s *Service) GetDeployment(ctx context.Context, req *connect.Request[deploy
 				if total > 0 {
 					if running == 0 {
 						// Surface live status in the response without mutating state during reads.
-						deployment.Status = deploymentsv1.DeploymentStatus_STOPPED
+						// A deployment that was stopped because it failed keeps saying so.
+						if currentStatus != deploymentsv1.DeploymentStatus_FAILED {
+							deployment.Status = deploymentsv1.DeploymentStatus_STOPPED
+						}
 					} else if running > 0 && dbDeployment.Status == int32(deploymentsv1.DeploymentStatus_STOPPED) {
 						// Surface live status in the response without mutating state during reads.
 						deployment.Status = deploymentsv1.DeploymentStatus_RUNNING

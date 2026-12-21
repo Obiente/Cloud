@@ -712,6 +712,7 @@ services:
       PORT: 3007
       <<: [*common-database, *common-metrics-db, *common-redis, *common-swarm-orchestrator, *common-vps, *common-dns-delegation, *common-notifications]
       ORCHESTRATOR_SYNC_INTERVAL: ${ORCHESTRATOR_SYNC_INTERVAL:-30s}
+      DEPLOYMENT_CRASH_LOOP_THRESHOLD: ${DEPLOYMENT_CRASH_LOOP_THRESHOLD:-10}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     deploy:
