@@ -70,3 +70,42 @@ func TestVPSSuspensionReconciliationFencesConcurrentUnsuspend(t *testing.T) {
 		t.Fatalf("suspension resurrected: %v %v", suspended, err)
 	}
 }
+
+// SQLite accepts untyped CASE results for an integer column; PostgreSQL does not.
+func TestVPSObservedStatusPostgres(t *testing.T) {
+	dsn := os.Getenv("OBIENTE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("requires isolated PostgreSQL")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, _ := db.DB()
+	defer pool.Close()
+	// One connection keeps the temporary tables visible to every statement.
+	pool.SetMaxOpenConns(1)
+	for _, statement := range []string{
+		"CREATE TEMPORARY TABLE vps_instances (id text PRIMARY KEY, status integer NOT NULL, updated_at timestamptz)",
+		"CREATE TEMPORARY TABLE vps_suspensions (vps_id text PRIMARY KEY)",
+		"INSERT INTO vps_instances (id, status) VALUES ('vps-free', 3), ('vps-held', 3)",
+		"INSERT INTO vps_suspensions (vps_id) VALUES ('vps-held')",
+	} {
+		if err := db.Exec(statement).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopped, suspended := int32(vpsv1.VPSStatus_STOPPED), int32(vpsv1.VPSStatus_SUSPENDED)
+	for id, want := range map[string]int32{"vps-free": stopped, "vps-held": suspended} {
+		if err := UpdateVPSObservedStatus(t.Context(), db, id, stopped); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		var got int32
+		if err := db.Raw("SELECT status FROM vps_instances WHERE id = ?", id).Scan(&got).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("%s: status %d, want %d", id, got, want)
+		}
+	}
+}
