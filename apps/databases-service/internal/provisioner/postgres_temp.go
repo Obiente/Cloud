@@ -64,14 +64,11 @@ func parsePostgresTempOverage(output string) (int, int64, error) {
 // plan's budget. It reports how many sessions were ended and how much space was
 // in use at that moment; both are zero while the database is within its budget.
 func (p *DockerProvisioner) EnforcePostgresTempBudget(ctx context.Context, containerID string, diskBytes int64) (int, int64, error) {
-	superuser, err := p.postgresSuperuser(ctx, containerID)
+	session, err := p.postgresSession(ctx, containerID)
 	if err != nil {
 		return 0, 0, err
 	}
-	query := fmt.Sprintf(postgresTempOverageSQL, postgresTempBudgetBytes(diskBytes))
-	output, err := p.client.ContainerExecRun(ctx, containerID, []string{
-		"psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", superuser, "-d", "postgres", "-c", query,
-	})
+	output, err := session(ctx, fmt.Sprintf(postgresTempOverageSQL, postgresTempBudgetBytes(diskBytes)))
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read temporary file usage: %w", err)
 	}

@@ -60,15 +60,6 @@ func TestResourceLimitsMatchDetectsContainersWithoutCeilings(t *testing.T) {
 	}
 }
 
-func TestCommandSetsTempFileLimit(t *testing.T) {
-	if !commandSetsTempFileLimit([]string{"postgres", "-c", "temp_file_limit=524288kB"}) {
-		t.Fatal("limit on the command line was not recognised")
-	}
-	if commandSetsTempFileLimit([]string{"postgres"}) || commandSetsTempFileLimit(nil) {
-		t.Fatal("a plain postgres command has no temp file limit")
-	}
-}
-
 func TestContainerEnvValue(t *testing.T) {
 	env := []string{"POSTGRES_USER_FILE=/run/x", "POSTGRES_USER=owner", "POSTGRES_DB=app"}
 	if got := containerEnvValue(env, "POSTGRES_USER"); got != "owner" {

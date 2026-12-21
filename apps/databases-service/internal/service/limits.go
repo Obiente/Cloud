@@ -2,6 +2,7 @@ package databases
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"databases-service/internal/provisioner"
@@ -15,11 +16,15 @@ const (
 	limitEnforcementInterval     = 15 * time.Minute
 	limitEnforcementTimeout      = 5 * time.Minute
 
-	// Temporary files grow within seconds, so their budget is checked far more
-	// often than the limits that only change with the plan.
-	tempBudgetInterval = 30 * time.Second
-	tempBudgetTimeout  = 20 * time.Second
+	// Temporary files grow within seconds, and a database that was just created
+	// has no server settings yet, so PostgreSQL is looked at far more often than
+	// the container limits that only change with the plan.
+	postgresGuardInterval = 30 * time.Second
+	postgresGuardTimeout  = 20 * time.Second
 )
+
+// postgresGuardFailures remembers the last failure reported per database.
+var postgresGuardFailures sync.Map
 
 // databasePlan is the resource allowance a database is entitled to.
 type databasePlan struct {
@@ -74,29 +79,32 @@ func (s *Service) StartLimitEnforcer(ctx context.Context) {
 		}
 	}()
 	go func() {
-		ticker := time.NewTicker(tempBudgetInterval)
+		ticker := time.NewTicker(postgresGuardInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				s.enforceTempBudgets(ctx)
+				s.guardPostgresDatabases(ctx)
 			}
 		}
 	}()
 }
 
-// enforceTempBudgets keeps the temporary files of each PostgreSQL database on
-// this node within its plan's budget. The per-session limit cannot do that on
-// its own: many sessions that each stay under it can still fill the disk.
-func (s *Service) enforceTempBudgets(ctx context.Context) {
-	sweepCtx, cancel := context.WithTimeout(ctx, tempBudgetTimeout)
+// guardPostgresDatabases keeps every running PostgreSQL database on this node
+// from exhausting it. It makes sure the server carries the plan's settings,
+// which only costs a call when the database is new or its plan changed, and it
+// keeps the temporary files of all sessions together within the plan's budget.
+// The per-session limit cannot do that on its own: many sessions that each
+// stay under it can still fill the disk.
+func (s *Service) guardPostgresDatabases(ctx context.Context) {
+	sweepCtx, cancel := context.WithTimeout(ctx, postgresGuardTimeout)
 	defer cancel()
 
 	localContainers, err := s.provisioner.LocalContainerStates(sweepCtx)
 	if err != nil {
-		logger.Debug("Temporary file budget check skipped: %v", err)
+		logger.Debug("PostgreSQL guard check skipped: %v", err)
 		return
 	}
 	running := false
@@ -114,7 +122,7 @@ func (s *Service) enforceTempBudgets(ctx context.Context) {
 	if err := database.DB.WithContext(sweepCtx).
 		Where("deleted_at IS NULL AND type = ? AND instance_id IS NOT NULL AND instance_id <> ''", int32(provisioner.DatabaseType_POSTGRESQL)).
 		Find(&instances).Error; err != nil {
-		logger.Debug("Temporary file budget check skipped: %v", err)
+		logger.Debug("PostgreSQL guard check skipped: %v", err)
 		return
 	}
 
@@ -124,6 +132,17 @@ func (s *Service) enforceTempBudgets(ctx context.Context) {
 			continue
 		}
 		plan, _ := effectiveDatabasePlan(inst)
+		if changed, err := s.provisioner.EnsurePostgresGuards(sweepCtx, *inst.InstanceID, plan.diskBytes); err != nil {
+			// The check repeats every half minute; report a failure once, not each time.
+			if previous, _ := postgresGuardFailures.Swap(inst.ID, err.Error()); previous != err.Error() {
+				logger.Warn("Failed to apply server settings to database %s: %v", inst.ID, err)
+			}
+		} else {
+			postgresGuardFailures.Delete(inst.ID)
+			if changed {
+				logger.Info("Applied plan server settings to database %s (%s)", inst.ID, inst.Size)
+			}
+		}
 		ended, usedBytes, err := s.provisioner.EnforcePostgresTempBudget(sweepCtx, *inst.InstanceID, plan.diskBytes)
 		if err != nil {
 			logger.Debug("Temporary file budget check failed for database %s: %v", inst.ID, err)

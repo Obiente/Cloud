@@ -3,7 +3,6 @@ package provisioner
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -48,44 +47,6 @@ func TestParsePostgresTempOverage(t *testing.T) {
 		if _, _, err := parsePostgresTempOverage(bad); err == nil {
 			t.Fatalf("%q was accepted", bad)
 		}
-	}
-}
-
-func TestAwaitPostgresGuardsWaitsForTheReload(t *testing.T) {
-	reads := 0
-	show := func(setting string) (string, error) {
-		reads++
-		if setting == "temp_file_limit" && reads < 3 {
-			return "-1", nil
-		}
-		return map[string]string{"temp_file_limit": "524288kB", "client_connection_check_interval": "10s"}[setting], nil
-	}
-	if err := awaitPostgresGuards(context.Background(), show, true, true, time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestAwaitPostgresGuardsFailsWhenASettingNeverTakesEffect(t *testing.T) {
-	unlimited := func(string) (string, error) { return "-1", nil }
-	if err := awaitPostgresGuards(context.Background(), unlimited, true, false, time.Millisecond); err == nil {
-		t.Fatal("an unlimited temp_file_limit was accepted as applied")
-	}
-	unchecked := func(setting string) (string, error) {
-		if setting == "client_connection_check_interval" {
-			return "0", nil
-		}
-		return "524288kB", nil
-	}
-	if err := awaitPostgresGuards(context.Background(), unchecked, true, true, time.Millisecond); err == nil {
-		t.Fatal("a disabled client connection check was accepted as applied")
-	}
-	unreadable := func(string) (string, error) { return "", errors.New("server is restarting") }
-	if err := awaitPostgresGuards(context.Background(), unreadable, true, false, time.Millisecond); err == nil {
-		t.Fatal("a setting that could not be read back was accepted as applied")
-	}
-	// Settings that were not written are not waited for.
-	if err := awaitPostgresGuards(context.Background(), unlimited, false, false, time.Millisecond); err != nil {
-		t.Fatal(err)
 	}
 }
 

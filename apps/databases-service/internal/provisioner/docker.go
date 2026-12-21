@@ -19,8 +19,9 @@ import (
 type DockerProvisioner struct {
 	client *docker.Client
 
-	// postgresSettled records containers whose PostgreSQL server settings have
-	// been confirmed, so the periodic sweep does not exec into them again.
+	// postgresSettled records, per container, the temp file limit whose
+	// settings have been confirmed on the server, so the periodic check does
+	// not exec into the container again until the plan changes.
 	postgresSettled sync.Map
 	// postgresSuperusers caches the role each PostgreSQL container was
 	// initialised with.
@@ -148,7 +149,6 @@ func (p *DockerProvisioner) ProvisionDatabase(ctx context.Context, cfg *Database
 			fmt.Sprintf("POSTGRES_PASSWORD=%s", cfg.Password),
 			fmt.Sprintf("POSTGRES_DB=%s", cfg.DatabaseID),
 		)
-		cmd = []string{"postgres", "-c", fmt.Sprintf("temp_file_limit=%dkB", postgresTempFileLimitKB(cfg.DiskBytes))}
 	case DatabaseType_MYSQL, DatabaseType_MARIADB:
 		env = append(env,
 			fmt.Sprintf("MYSQL_USER=%s", cfg.Username),
@@ -383,123 +383,7 @@ func (p *DockerProvisioner) EnforceLimits(ctx context.Context, containerID strin
 		changed = true
 	}
 
-	if cfg.Type != DatabaseType_POSTGRESQL || inspect.Config == nil {
-		return changed, nil
-	}
-	if inspect.State == nil || !inspect.State.Running {
-		// The settings live in the data directory and need a running server.
-		// The next sweep after the database starts applies them.
-		return changed, nil
-	}
-	if _, settled := p.postgresSettled.Load(containerID); settled {
-		return changed, nil
-	}
-	tempLimitKB := int64(0)
-	if !commandSetsTempFileLimit(inspect.Config.Cmd) {
-		tempLimitKB = postgresTempFileLimitKB(cfg.DiskBytes)
-	}
-	set, err := p.ensurePostgresGuards(ctx, containerID, containerEnvValue(inspect.Config.Env, "POSTGRES_USER"), tempLimitKB)
-	if err != nil {
-		return changed, err
-	}
-	p.postgresSettled.Store(containerID, struct{}{})
-	return changed || set, nil
-}
-
-// postgresClientCheckInterval is how often a busy backend checks that its
-// client is still connected. PostgreSQL does not check by default, so a query
-// whose client timed out and disconnected keeps running to completion while
-// the client retries on a new connection.
-const postgresClientCheckInterval = "10s"
-
-// ensurePostgresGuards applies server settings that keep one database from
-// exhausting the node. Only PostgreSQL's unguarded defaults are replaced; a
-// value that is already set, for example a tighter one chosen by an operator,
-// is left alone. A tempLimitKB of zero leaves the temp file limit untouched.
-func (p *DockerProvisioner) ensurePostgresGuards(ctx context.Context, containerID, superuser string, tempLimitKB int64) (bool, error) {
-	if superuser == "" {
-		superuser = "postgres"
-	}
-	psql := []string{"psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", superuser, "-d", "postgres"}
-	show := func(setting string) (string, error) {
-		value, err := p.client.ContainerExecRun(ctx, containerID, append(append([]string{}, psql...), "-c", "SHOW "+setting))
-		return strings.TrimSpace(value), err
-	}
-
-	var statements []string
-	setTempLimit, setClientCheck := false, false
-	if tempLimitKB > 0 {
-		current, err := show("temp_file_limit")
-		if err != nil {
-			return false, fmt.Errorf("failed to read temp_file_limit: %w", err)
-		}
-		if current == "-1" {
-			statements = append(statements, fmt.Sprintf("ALTER SYSTEM SET temp_file_limit = '%dkB'", tempLimitKB))
-			setTempLimit = true
-		}
-	}
-	// Servers before PostgreSQL 14 do not have the setting and report an error.
-	if current, err := show("client_connection_check_interval"); err == nil && current == "0" {
-		statements = append(statements, fmt.Sprintf("ALTER SYSTEM SET client_connection_check_interval = '%s'", postgresClientCheckInterval))
-		setClientCheck = true
-	}
-	if len(statements) == 0 {
-		return false, nil
-	}
-
-	args := append([]string{}, psql...)
-	for _, statement := range append(statements, "SELECT pg_reload_conf()") {
-		args = append(args, "-c", statement)
-	}
-	if _, err := p.client.ContainerExecRun(ctx, containerID, args); err != nil {
-		return false, fmt.Errorf("failed to apply server settings: %w", err)
-	}
-	// pg_reload_conf only reports that the reload signal was sent. The caller
-	// stops revisiting a container once this returns without error, so the
-	// settings are read back first.
-	if err := awaitPostgresGuards(ctx, show, setTempLimit, setClientCheck, postgresReloadCheckDelay); err != nil {
-		return true, err
-	}
-	return true, nil
-}
-
-const (
-	postgresReloadChecks     = 6
-	postgresReloadCheckDelay = 500 * time.Millisecond
-)
-
-// awaitPostgresGuards waits for a configuration reload to reach new sessions
-// and fails when a guard that was just written is still at its unguarded default.
-func awaitPostgresGuards(ctx context.Context, show func(string) (string, error), tempLimit, clientCheck bool, delay time.Duration) error {
-	pending := ""
-	for attempt := 0; attempt < postgresReloadChecks; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
-			}
-		}
-		if pending = postgresGuardPending(show, tempLimit, clientCheck); pending == "" {
-			return nil
-		}
-	}
-	return fmt.Errorf("%s was written but is not in effect", pending)
-}
-
-// postgresGuardPending names a guard that is still at its unguarded default.
-func postgresGuardPending(show func(string) (string, error), tempLimit, clientCheck bool) string {
-	if tempLimit {
-		if value, err := show("temp_file_limit"); err != nil || value == "-1" {
-			return "temp_file_limit"
-		}
-	}
-	if clientCheck {
-		if value, err := show("client_connection_check_interval"); err != nil || value == "0" {
-			return "client_connection_check_interval"
-		}
-	}
-	return ""
+	return changed, nil
 }
 
 // LocalContainerStates returns the runtime state of every managed database
@@ -530,17 +414,6 @@ func resourceLimitsMatch(current container.Resources, want resourceLimits) bool 
 		return false
 	}
 	return current.PidsLimit != nil && *current.PidsLimit == want.pidsLimit
-}
-
-// commandSetsTempFileLimit reports whether the container was started with the
-// limit on its command line, which is how new databases get it.
-func commandSetsTempFileLimit(cmd []string) bool {
-	for _, arg := range cmd {
-		if strings.HasPrefix(strings.TrimSpace(arg), "temp_file_limit=") {
-			return true
-		}
-	}
-	return false
 }
 
 func containerEnvValue(env []string, key string) string {

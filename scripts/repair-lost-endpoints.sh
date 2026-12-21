@@ -7,9 +7,16 @@
 # passes, and nothing restarts it, but no other container can reach it: the
 # reverse proxy answers 502 for the service until someone forces an update.
 #
-# A container counts only when it has been up for MIN_AGE_SEC and its task is
-# still meant to run. When more than MAX_SERVICES are affected at once nothing
-# is restarted, because that points at the node and needs a person.
+# The check runs on every node, because a container can only be inspected on
+# the node it runs on. A manager restarts the affected service with a forced
+# update. A worker cannot update services, so it kills the affected container
+# and leaves it to Swarm to start a replacement task; the kill makes the task
+# end with a failure, which every restart condition except "none" acts on.
+#
+# A container counts only when it has been up for MIN_AGE_SEC and, where task
+# state can be read, its task is still meant to run. When more than
+# MAX_SERVICES are affected at once nothing is restarted, because that points
+# at the node and needs a person.
 #
 # Usage: repair-lost-endpoints.sh [--apply]   (without --apply it only reports)
 # Tunables (environment): MIN_AGE_SEC, MAX_SERVICES.
@@ -20,13 +27,12 @@ MAX_SERVICES=${MAX_SERVICES:-5}
 APPLY=0
 [ "${1:-}" = "--apply" ] && APPLY=1
 
-if [ "$(docker info --format '{{.Swarm.ControlAvailable}}' 2>/dev/null)" != "true" ]; then
-  echo "this node is not a Swarm manager, so services cannot be updated from here; nothing checked"
-  exit 0
-fi
+manager=0
+[ "$(docker info --format '{{.Swarm.ControlAvailable}}' 2>/dev/null)" = "true" ] && manager=1
 
 now=$(date +%s)
 services=()
+containers=()
 
 while read -r id; do
   [ -z "$id" ] && continue
@@ -49,11 +55,15 @@ while read -r id; do
   done
   [ -z "$lost" ] && continue
 
-  # A container whose task was shut down is the orphan reaper's business.
-  desired=$(docker inspect --type task "$task" --format '{{.DesiredState}}' 2>/dev/null) || continue
-  [ "$desired" = "running" ] || continue
+  # A container whose task was shut down is the orphan reaper's business. Only
+  # a manager can read task state; a worker goes by the container alone.
+  if [ "$manager" -eq 1 ]; then
+    desired=$(docker inspect --type task "$task" --format '{{.DesiredState}}' 2>/dev/null) || continue
+    [ "$desired" = "running" ] || continue
+  fi
 
   echo "lost endpoint: $service (container ${id:0:12}, no address on$lost)"
+  containers+=("$service $id")
   case " ${services[*]:-} " in *" $service "*) ;; *) services+=("$service") ;; esac
 done < <(docker ps -q --filter label=com.docker.swarm.task.id)
 
@@ -72,13 +82,27 @@ if [ "$count" -gt "$MAX_SERVICES" ]; then
 fi
 
 failed=0
-for service in "${services[@]}"; do
-  if docker service update --force --detach --quiet "$service" >/dev/null 2>&1; then
-    echo "restarted $service"
-  else
-    echo "could not restart $service" >&2
-    failed=1
-  fi
-  sleep 5
-done
+if [ "$manager" -eq 1 ]; then
+  for service in "${services[@]}"; do
+    if docker service update --force --detach --quiet "$service" >/dev/null 2>&1; then
+      echo "restarted $service"
+    else
+      echo "could not restart $service" >&2
+      failed=1
+    fi
+    sleep 5
+  done
+else
+  for entry in "${containers[@]}"; do
+    service=${entry%% *}
+    id=${entry#* }
+    if docker kill "$id" >/dev/null 2>&1; then
+      echo "killed container ${id:0:12} of $service so Swarm replaces its task"
+    else
+      echo "could not kill container ${id:0:12} of $service" >&2
+      failed=1
+    fi
+    sleep 5
+  done
+fi
 exit "$failed"
