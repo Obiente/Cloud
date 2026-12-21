@@ -44,7 +44,9 @@ services:
         ]
       interval: 5s
       timeout: 3s
-      retries: 12
+      # Five minutes of failed probes, like the other services, so a slow
+      # Docker daemon does not get a healthy dashboard replaced.
+      retries: 60
       start_period: 30s
     # Swarm deployment configuration for high availability
     deploy:

@@ -33,13 +33,35 @@ func postgresTempBudgetBytes(diskBytes int64) int64 {
 // Sessions are terminated, not cancelled: a cancel does nothing to a session
 // that sits idle with an open cursor, and its files would stay. The CASE keeps
 // the terminate call from being evaluated for sessions the budget has room for.
-const postgresTempOverageSQL = `WITH spill AS (
+//
+// pg_ls_tmpdir() is not used: it lists one tablespace and leaves out the
+// directories parallel queries share their temporary files in. The query walks
+// the temporary directory of every tablespace instead, one level deep, which is
+// where those shared files are. A file that disappears while it is being read
+// is left out.
+const postgresTempOverageSQL = `WITH dirs AS (
+  SELECT 'base/pgsql_tmp' AS dir
+  UNION ALL
+  SELECT 'pg_tblspc/' || t.oid || '/' || v || '/pgsql_tmp'
+  FROM pg_tablespace t, LATERAL pg_ls_dir('pg_tblspc/' || t.oid, true, false) v
+  WHERE t.spcname NOT IN ('pg_default', 'pg_global')
+), entries AS (
+  SELECT d.dir || '/' || e AS path, e AS name, s.size, s.isdir
+  FROM dirs d, LATERAL pg_ls_dir(d.dir, true, false) e, LATERAL pg_stat_file(d.dir || '/' || e, true) s
+  WHERE e ~ '^pgsql_tmp[0-9]+\.'
+), files AS (
+  SELECT name, size FROM entries WHERE NOT isdir
+  UNION ALL
+  SELECT en.name, s.size
+  FROM entries en, LATERAL pg_ls_dir(en.path, true, false) f, LATERAL pg_stat_file(en.path || '/' || f, true) s
+  WHERE en.isdir
+), spill AS (
   SELECT substring(name from '^pgsql_tmp([0-9]+)\.')::int AS pid, sum(size) AS bytes
-  FROM pg_ls_tmpdir() GROUP BY 1
+  FROM files WHERE size IS NOT NULL GROUP BY 1
 ), ranked AS (
   SELECT pid, bytes, sum(bytes) OVER () AS total,
          coalesce(sum(bytes) OVER (ORDER BY bytes DESC, pid ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS larger
-  FROM spill WHERE pid IS NOT NULL
+  FROM spill
 )
 SELECT count(*) FILTER (WHERE CASE WHEN total - larger > %d THEN pg_terminate_backend(pid) ELSE false END),
        coalesce(max(total), 0)
