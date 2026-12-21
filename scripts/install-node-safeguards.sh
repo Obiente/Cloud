@@ -5,6 +5,7 @@
 #   2. docker-stall-recorder: captures diagnostics when the Docker API stalls.
 #   3. Hourly reaper for leaked storage-measurement helper containers.
 #   4. Reaper for containers that outlived their Swarm task.
+#   5. Restart of services whose container lost its overlay network address.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,6 +19,7 @@ fi
 install -m 755 "$SCRIPT_DIR/docker-stall-recorder.sh" /usr/local/sbin/docker-stall-recorder
 install -m 755 "$SCRIPT_DIR/reap-storage-helpers.sh" /usr/local/sbin/obiente-reap-helpers
 install -m 755 "$SCRIPT_DIR/reap-orphan-tasks.sh" /usr/local/sbin/obiente-reap-orphans
+install -m 755 "$SCRIPT_DIR/repair-lost-endpoints.sh" /usr/local/sbin/obiente-repair-endpoints
 
 mkdir -p /etc/systemd/journald.conf.d
 cat > /etc/systemd/journald.conf.d/00-size-cap.conf <<EOF
@@ -91,11 +93,36 @@ RandomizedDelaySec=60
 WantedBy=timers.target
 EOF
 
+cat > /etc/systemd/system/obiente-repair-endpoints.service <<'EOF'
+[Unit]
+Description=Restart services whose container lost its overlay network address
+After=docker.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=180
+ExecStart=/usr/local/sbin/obiente-repair-endpoints --apply
+EOF
+
+cat > /etc/systemd/system/obiente-repair-endpoints.timer <<'EOF'
+[Unit]
+Description=Regular check for containers that lost their overlay network address
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target
+EOF
+
 systemctl daemon-reload
 systemctl restart systemd-journald
 systemctl enable --now docker-stall-recorder.service
 systemctl restart docker-stall-recorder.service
 systemctl enable --now obiente-reap-helpers.timer
 systemctl enable --now obiente-reap-orphans.timer
+systemctl enable --now obiente-repair-endpoints.timer
 
-echo "installed: journal cap $JOURNAL_MAX_USE, docker-stall-recorder, obiente-reap-helpers.timer, obiente-reap-orphans.timer"
+echo "installed: journal cap $JOURNAL_MAX_USE, docker-stall-recorder, obiente-reap-helpers.timer, obiente-reap-orphans.timer, obiente-repair-endpoints.timer"

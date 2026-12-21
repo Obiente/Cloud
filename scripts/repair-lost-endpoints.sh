@@ -1,0 +1,79 @@
+#!/bin/bash
+# Restarts services whose running container has lost its overlay network address.
+#
+# After a Docker control-plane stall a task container can keep running while its
+# endpoint on an overlay network is gone. Swarm still reports the task as
+# running with its old address, the health check inside the container still
+# passes, and nothing restarts it, but no other container can reach it: the
+# reverse proxy answers 502 for the service until someone forces an update.
+#
+# A container counts only when it has been up for MIN_AGE_SEC and its task is
+# still meant to run. When more than MAX_SERVICES are affected at once nothing
+# is restarted, because that points at the node and needs a person.
+#
+# Usage: repair-lost-endpoints.sh [--apply]   (without --apply it only reports)
+# Tunables (environment): MIN_AGE_SEC, MAX_SERVICES.
+set -u
+
+MIN_AGE_SEC=${MIN_AGE_SEC:-300}
+MAX_SERVICES=${MAX_SERVICES:-5}
+APPLY=0
+[ "${1:-}" = "--apply" ] && APPLY=1
+
+now=$(date +%s)
+services=()
+
+while read -r id; do
+  [ -z "$id" ] && continue
+  info=$(docker inspect "$id" --format '{{.State.StartedAt}}|{{index .Config.Labels "com.docker.swarm.service.name"}}|{{index .Config.Labels "com.docker.swarm.task.id"}}|{{range $name, $net := .NetworkSettings.Networks}}{{$name}}={{$net.IPAddress}};{{end}}' 2>/dev/null) || continue
+  IFS='|' read -r started service task networks <<<"$info"
+  [ -z "$service" ] && continue
+
+  started_at=$(date -d "$started" +%s 2>/dev/null) || continue
+  [ $((now - started_at)) -lt "$MIN_AGE_SEC" ] && continue
+
+  lost=""
+  IFS=';' read -ra attached <<<"$networks"
+  for entry in "${attached[@]}"; do
+    [ -z "$entry" ] && continue
+    network=${entry%%=*}
+    address=${entry#*=}
+    # Host and none networking never carry an address.
+    case "$network" in host|none) continue ;; esac
+    case "$address" in ''|'invalid IP'|'<nil>') lost="$lost $network" ;; esac
+  done
+  [ -z "$lost" ] && continue
+
+  # A container whose task was shut down is the orphan reaper's business.
+  desired=$(docker inspect "$task" --format '{{.DesiredState}}' 2>/dev/null) || continue
+  [ "$desired" = "running" ] || continue
+
+  echo "lost endpoint: $service (container ${id:0:12}, no address on$lost)"
+  case " ${services[*]:-} " in *" $service "*) ;; *) services+=("$service") ;; esac
+done < <(docker ps -q --filter label=com.docker.swarm.task.id)
+
+count=${#services[@]}
+if [ "$count" -eq 0 ]; then
+  echo "no running task container has lost a network address"
+  exit 0
+fi
+if [ "$APPLY" -ne 1 ]; then
+  echo "found $count affected services (run with --apply to restart them)"
+  exit 0
+fi
+if [ "$count" -gt "$MAX_SERVICES" ]; then
+  echo "refusing to restart $count services at once (limit $MAX_SERVICES); check the node" >&2
+  exit 1
+fi
+
+failed=0
+for service in "${services[@]}"; do
+  if docker service update --force --detach --quiet "$service" >/dev/null 2>&1; then
+    echo "restarted $service"
+  else
+    echo "could not restart $service" >&2
+    failed=1
+  fi
+  sleep 5
+done
+exit "$failed"
