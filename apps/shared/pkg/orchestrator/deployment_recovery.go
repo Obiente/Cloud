@@ -52,7 +52,8 @@ func (dm *DeploymentManager) ReconcileDeploymentIntentLocked(ctx context.Context
 		if err != nil {
 			return err
 		}
-		return database.DB.WithContext(ctx).Model(&database.Deployment{}).Where("id = ? AND desired_state = 'stopped'", id).Update("status", int32(deploymentsv1.DeploymentStatus_STOPPED)).Error
+		// A deployment that was stopped because it failed keeps saying so.
+		return database.DB.WithContext(ctx).Model(&database.Deployment{}).Where("id = ? AND desired_state = 'stopped' AND status <> ?", id, int32(deploymentsv1.DeploymentStatus_FAILED)).Update("status", int32(deploymentsv1.DeploymentStatus_STOPPED)).Error
 	default:
 		return fmt.Errorf("deployment has no recovery intent")
 	}

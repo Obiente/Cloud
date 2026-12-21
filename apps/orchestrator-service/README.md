@@ -24,6 +24,7 @@ See shared configuration in `docker-compose.yml` for common variables.
 
 - `PORT` - Service port (default: 3007)
 - `ORCHESTRATOR_SYNC_INTERVAL` - Interval for syncing node state (default: 30s)
+- `DEPLOYMENT_CRASH_LOOP_THRESHOLD` - Failed starts in a row before a deployment is stopped and marked as failed (default: 10, 0 disables)
 - `REDIS_URL` - Redis connection URL (for caching)
 
 ## Endpoints

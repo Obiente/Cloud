@@ -25,6 +25,7 @@ type OrchestratorService struct {
 	healthChecker     *registry.HealthChecker
 	metricsStreamer   *shared.MetricsStreamer
 	rollbackMonitor   *RollbackMonitor
+	crashLoopMonitor  *CrashLoopMonitor
 	syncInterval      time.Duration
 	ctx               context.Context
 	cancel            context.CancelFunc
@@ -59,6 +60,12 @@ func NewOrchestratorService(strategy string, maxDeploymentsPerNode int, syncInte
 		rollbackMonitor = nil
 	}
 
+	// Stops deployments that keep failing to start (nil when disabled).
+	var crashLoopMonitor *CrashLoopMonitor
+	if dockerClient, ok := deploymentManager.GetDockerClient().(swarmTaskLister); ok {
+		crashLoopMonitor = NewCrashLoopMonitor(dockerClient, deploymentManager)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Register global metrics streamer for access from other services
@@ -70,6 +77,7 @@ func NewOrchestratorService(strategy string, maxDeploymentsPerNode int, syncInte
 		healthChecker:     healthChecker,
 		metricsStreamer:   metricsStreamer,
 		rollbackMonitor:   rollbackMonitor,
+		crashLoopMonitor:  crashLoopMonitor,
 		syncInterval:      syncInterval,
 		ctx:               ctx,
 		cancel:            cancel,
@@ -131,6 +139,11 @@ func (os *OrchestratorService) Start() {
 	if os.rollbackMonitor != nil {
 		os.rollbackMonitor.Start()
 		logger.Debug("[Orchestrator] Started rollback monitor")
+	}
+
+	if os.crashLoopMonitor != nil {
+		os.crashLoopMonitor.Start()
+		logger.Debug("[Orchestrator] Started crash loop monitor")
 	}
 
 	// Start microservice Traefik label sync (every 30 seconds)
@@ -198,6 +211,11 @@ func (os *OrchestratorService) Stop() {
 	if os.rollbackMonitor != nil {
 		os.rollbackMonitor.Stop()
 		logger.Debug("[Orchestrator] Stopped rollback monitor")
+	}
+
+	if os.crashLoopMonitor != nil {
+		os.crashLoopMonitor.Stop()
+		logger.Debug("[Orchestrator] Stopped crash loop monitor")
 	}
 
 	logger.Info("[Orchestrator] Orchestration service stopped")
