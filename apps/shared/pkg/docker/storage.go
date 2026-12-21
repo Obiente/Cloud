@@ -22,8 +22,11 @@ const (
 	storageProbeLabel  = "cloud.obiente.storage-probe=true"
 	// A probe runs `du` for at most a few minutes; anything older that is not
 	// running was abandoned by an interrupted measurement.
-	storageProbeStaleAge     = 15 * time.Minute
-	storageProbeReapInterval = 10 * time.Minute
+	storageProbeStaleAge = 15 * time.Minute
+	// A probe only runs `du`. One that is still running after this long was
+	// abandoned by a measurement that timed out while the daemon was stalled.
+	storageProbeRunningStaleAge = time.Hour
+	storageProbeReapInterval    = 10 * time.Minute
 )
 
 // StorageInfo separates immutable images from tenant volume and writable-layer bytes.
@@ -146,12 +149,11 @@ func reapStaleStorageProbes() {
 		defer cancel()
 		output, err := exec.CommandContext(ctx, "docker", "ps", "-a", "--no-trunc",
 			"--filter", "name="+storageProbePrefix,
-			"--filter", "status=created", "--filter", "status=exited", "--filter", "status=dead",
-			"--format", "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}").Output()
+			"--format", "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}\t{{.State}}").Output()
 		if err != nil {
 			return
 		}
-		ids := staleStorageProbeIDs(string(output), time.Now(), storageProbeStaleAge)
+		ids := staleStorageProbeIDs(string(output), time.Now(), storageProbeStaleAge, storageProbeRunningStaleAge)
 		// Small batches keep the cleanup from loading the daemon it protects.
 		for len(ids) > 0 && ctx.Err() == nil {
 			n := min(len(ids), 20)
@@ -162,17 +164,30 @@ func reapStaleStorageProbes() {
 	}()
 }
 
-// staleStorageProbeIDs picks probe containers older than minAge out of
-// `docker ps` output formatted as "ID<TAB>Names<TAB>CreatedAt".
-func staleStorageProbeIDs(psOutput string, now time.Time, minAge time.Duration) []string {
+// staleStorageProbeIDs picks abandoned probe containers out of `docker ps`
+// output formatted as "ID<TAB>Names<TAB>CreatedAt<TAB>State". A probe that is
+// not running is abandoned once it is older than minAge. A probe that is still
+// running may be a measurement in progress, so it has to be older than
+// runningMinAge.
+func staleStorageProbeIDs(psOutput string, now time.Time, minAge, runningMinAge time.Duration) []string {
 	ids := []string{}
 	for _, line := range strings.Split(psOutput, "\n") {
 		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) != 3 || !strings.HasPrefix(fields[1], storageProbePrefix) {
+		if len(fields) != 4 || !strings.HasPrefix(fields[1], storageProbePrefix) {
 			continue
 		}
 		created, err := time.Parse("2006-01-02 15:04:05 -0700 MST", fields[2])
-		if err != nil || now.Sub(created) < minAge {
+		if err != nil {
+			continue
+		}
+		required := minAge
+		switch fields[3] {
+		case "created", "exited", "dead":
+		default:
+			// Running, paused, restarting or being removed.
+			required = max(minAge, runningMinAge)
+		}
+		if now.Sub(created) < required {
 			continue
 		}
 		ids = append(ids, fields[0])

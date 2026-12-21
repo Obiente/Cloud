@@ -254,6 +254,12 @@ func (s *Service) CreateDatabase(ctx context.Context, req *connect.Request[datab
 			return
 		}
 
+		// A new PostgreSQL server has no limits of its own yet. Give it the
+		// plan's settings before it is reported as running.
+		if req.Msg.GetType() == databasesv1.DatabaseType_POSTGRESQL {
+			s.applyInitialPostgresGuards(provisionCtx, id, result.ContainerID, diskBytes)
+		}
+
 		// Update database instance with container info
 		dbInstance.InstanceID = &result.ContainerID
 		dbInstance.Host = &result.Host

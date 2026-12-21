@@ -13,6 +13,10 @@
 # and leaves it to Swarm to start a replacement task; the kill makes the task
 # end with a failure, which every restart condition except "none" acts on.
 #
+# An endpoint counts as lost when an attached network has no address, or, on a
+# manager, when a network the task is meant to be on is missing from the
+# container altogether. A worker cannot read the task and only sees the former.
+#
 # A container counts only when it has been up for MIN_AGE_SEC and, where task
 # state can be read, its task is still meant to run. When more than
 # MAX_SERVICES are affected at once nothing is restarted, because that points
@@ -44,23 +48,32 @@ while read -r id; do
   [ $((now - started_at)) -lt "$MIN_AGE_SEC" ] && continue
 
   lost=""
+  present=" "
   IFS=';' read -ra attached <<<"$networks"
   for entry in "${attached[@]}"; do
     [ -z "$entry" ] && continue
     network=${entry%%=*}
     address=${entry#*=}
+    present="$present$network "
     # Host and none networking never carry an address.
     case "$network" in host|none) continue ;; esac
     case "$address" in ''|'invalid IP'|'<nil>') lost="$lost $network" ;; esac
   done
-  [ -z "$lost" ] && continue
 
   # A container whose task was shut down is the orphan reaper's business. Only
-  # a manager can read task state; a worker goes by the container alone.
+  # a manager can read the task; a worker goes by the container alone.
   if [ "$manager" -eq 1 ]; then
-    desired=$(docker inspect --type task "$task" --format '{{.DesiredState}}' 2>/dev/null) || continue
-    [ "$desired" = "running" ] || continue
+    state=$(docker inspect --type task "$task" --format '{{.DesiredState}}|{{range .NetworksAttachments}}{{.Network.Spec.Name}};{{end}}' 2>/dev/null) || continue
+    [ "${state%%|*}" = "running" ] || continue
+    # Docker can drop a lost endpoint from the container's list entirely.
+    IFS=';' read -ra expected <<<"${state#*|}"
+    for network in "${expected[@]}"; do
+      [ -z "$network" ] && continue
+      case "$network" in host|none) continue ;; esac
+      case "$present" in *" $network "*) ;; *) lost="$lost $network(missing)" ;; esac
+    done
   fi
+  [ -z "$lost" ] && continue
 
   echo "lost endpoint: $service (container ${id:0:12}, no address on$lost)"
   containers+=("$service $id")

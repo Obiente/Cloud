@@ -16,11 +16,16 @@ const (
 	limitEnforcementInterval     = 15 * time.Minute
 	limitEnforcementTimeout      = 5 * time.Minute
 
-	// Temporary files grow within seconds, and a database that was just created
-	// has no server settings yet, so PostgreSQL is looked at far more often than
-	// the container limits that only change with the plan.
-	postgresGuardInterval = 30 * time.Second
-	postgresGuardTimeout  = 20 * time.Second
+	// Temporary files grow within seconds, so PostgreSQL is looked at far more
+	// often than the container limits that only change with the plan, and
+	// again after a few seconds while a database is using a good part of its
+	// temporary file budget.
+	postgresGuardInterval      = 30 * time.Second
+	postgresGuardBusyInterval  = 5 * time.Second
+	postgresGuardTimeout       = 20 * time.Second
+	postgresGuardInitialDelay  = 5 * time.Second
+	postgresInitialGuardWait   = 90 * time.Second
+	postgresInitialGuardPeriod = 2 * time.Second
 )
 
 // postgresGuardFailures remembers the last failure reported per database.
@@ -79,17 +84,42 @@ func (s *Service) StartLimitEnforcer(ctx context.Context) {
 		}
 	}()
 	go func() {
-		ticker := time.NewTicker(postgresGuardInterval)
-		defer ticker.Stop()
+		timer := time.NewTimer(postgresGuardInitialDelay)
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				s.guardPostgresDatabases(ctx)
+			case <-timer.C:
+				if s.guardPostgresDatabases(ctx) {
+					timer.Reset(postgresGuardBusyInterval)
+				} else {
+					timer.Reset(postgresGuardInterval)
+				}
 			}
 		}
 	}()
+}
+
+// applyInitialPostgresGuards gives a database that was just created its server
+// settings before it is reported as running. The server needs a moment to
+// initialise, so this keeps trying for a while. If it does not get through,
+// the regular check applies the settings within its next pass.
+func (s *Service) applyInitialPostgresGuards(ctx context.Context, databaseID, containerID string, diskBytes int64) {
+	waitCtx, cancel := context.WithTimeout(ctx, postgresInitialGuardWait)
+	defer cancel()
+	var err error
+	for {
+		if _, err = s.provisioner.EnsurePostgresGuards(waitCtx, containerID, diskBytes); err == nil {
+			return
+		}
+		select {
+		case <-waitCtx.Done():
+			logger.Warn("Database %s started before its server settings could be applied; the regular check will apply them: %v", databaseID, err)
+			return
+		case <-time.After(postgresInitialGuardPeriod):
+		}
+	}
 }
 
 // guardPostgresDatabases keeps every running PostgreSQL database on this node
@@ -97,15 +127,16 @@ func (s *Service) StartLimitEnforcer(ctx context.Context) {
 // which only costs a call when the database is new or its plan changed, and it
 // keeps the temporary files of all sessions together within the plan's budget.
 // The per-session limit cannot do that on its own: many sessions that each
-// stay under it can still fill the disk.
-func (s *Service) guardPostgresDatabases(ctx context.Context) {
+// stay under it can still fill the disk. It reports whether any database is
+// using enough of its budget to be looked at again soon.
+func (s *Service) guardPostgresDatabases(ctx context.Context) bool {
 	sweepCtx, cancel := context.WithTimeout(ctx, postgresGuardTimeout)
 	defer cancel()
 
 	localContainers, err := s.provisioner.LocalContainerStates(sweepCtx)
 	if err != nil {
 		logger.Debug("PostgreSQL guard check skipped: %v", err)
-		return
+		return false
 	}
 	running := false
 	for _, state := range localContainers {
@@ -115,7 +146,7 @@ func (s *Service) guardPostgresDatabases(ctx context.Context) {
 		}
 	}
 	if !running {
-		return
+		return false
 	}
 
 	var instances []database.DatabaseInstance
@@ -123,9 +154,10 @@ func (s *Service) guardPostgresDatabases(ctx context.Context) {
 		Where("deleted_at IS NULL AND type = ? AND instance_id IS NOT NULL AND instance_id <> ''", int32(provisioner.DatabaseType_POSTGRESQL)).
 		Find(&instances).Error; err != nil {
 		logger.Debug("PostgreSQL guard check skipped: %v", err)
-		return
+		return false
 	}
 
+	busy := false
 	for i := range instances {
 		inst := &instances[i]
 		if localContainers[*inst.InstanceID] != "running" {
@@ -143,15 +175,17 @@ func (s *Service) guardPostgresDatabases(ctx context.Context) {
 				logger.Info("Applied plan server settings to database %s (%s)", inst.ID, inst.Size)
 			}
 		}
-		ended, usedBytes, err := s.provisioner.EnforcePostgresTempBudget(sweepCtx, *inst.InstanceID, plan.diskBytes)
+		usage, err := s.provisioner.EnforcePostgresTempBudget(sweepCtx, *inst.InstanceID, plan.diskBytes)
 		if err != nil {
 			logger.Debug("Temporary file budget check failed for database %s: %v", inst.ID, err)
 			continue
 		}
-		if ended > 0 {
-			logger.Warn("Database %s held %d MiB of temporary files across its sessions; ended the %d largest to return it to its budget", inst.ID, usedBytes>>20, ended)
+		if usage.Ended > 0 {
+			logger.Warn("Database %s held %d MiB of temporary files across its sessions (budget %d MiB); ended the %d largest to return it to its budget", inst.ID, usage.UsedBytes>>20, usage.BudgetBytes>>20, usage.Ended)
 		}
+		busy = busy || usage.Climbing()
 	}
+	return busy
 }
 
 func (s *Service) enforceDatabaseLimits(ctx context.Context) {

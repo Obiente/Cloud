@@ -35,6 +35,18 @@ func TestPostgresTempBudgetLeavesRoomForSeveralSessionsAtTheirLimit(t *testing.T
 	}
 }
 
+func TestPostgresTempUsageIsClimbingFromAQuarterOfTheBudget(t *testing.T) {
+	budget := int64(8 << 30)
+	for used, want := range map[int64]bool{0: false, 1 << 30: false, 2 << 30: true, 9 << 30: true} {
+		if got := (PostgresTempUsage{UsedBytes: used, BudgetBytes: budget}).Climbing(); got != want {
+			t.Fatalf("%d of %d bytes: climbing = %v, want %v", used, budget, got, want)
+		}
+	}
+	if (PostgresTempUsage{}).Climbing() {
+		t.Fatal("a reading without a budget counts as climbing")
+	}
+}
+
 func TestParsePostgresTempOverage(t *testing.T) {
 	ended, total, err := parsePostgresTempOverage("3|26843545600\n")
 	if err != nil || ended != 3 || total != 26843545600 {
@@ -114,8 +126,13 @@ func TestPostgresTempOverageEndsOnlyTheLargestSessions(t *testing.T) {
 		return ended, used
 	}
 
-	if ended, used := enforce(total); ended != 0 || used != 0 {
-		t.Fatalf("within budget: ended %d sessions, reported %d bytes", ended, used)
+	if ended, used := enforce(total); ended != 0 || used != total {
+		t.Fatalf("within budget: ended %d sessions, reported %d bytes of %d", ended, used, total)
+	}
+	for name, conn := range map[string]*sql.Conn{"large": large, "medium": medium, "small": small} {
+		if _, err := conn.ExecContext(ctx, "FETCH 1 FROM spill"); err != nil {
+			t.Fatalf("the %s session was ended while the database was within its budget: %v", name, err)
+		}
 	}
 	// Room for the two smaller sessions, but not for all three.
 	if ended, used := enforce(total - 1); ended != 1 || used != total {

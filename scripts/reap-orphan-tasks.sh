@@ -52,7 +52,8 @@ while read -r id; do
     # Only a task Swarm has verifiably forgotten counts as missing; then the
     # container's age stands in for the time of the shutdown. Any other failure
     # says nothing about the task.
-    grep -q "task $task not found" "$errors" || continue
+    # Docker words this differently across versions.
+    grep -Eqi "task $task not found|no such task: $task" "$errors" || continue
     desired=missing
     since=$(date -d "$(docker inspect "$id" --format '{{.State.StartedAt}}' 2>/dev/null)" +%s 2>/dev/null) || continue
   fi

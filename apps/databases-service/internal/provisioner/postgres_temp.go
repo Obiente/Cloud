@@ -27,10 +27,12 @@ func postgresTempBudgetBytes(diskBytes int64) int64 {
 
 // postgresTempOverageSQL ends the sessions holding the most temporary file
 // space, largest first, until what remains fits the budget (%d, in bytes). It
-// returns how many sessions were ended and the space in use before that.
+// returns how many sessions were ended and the space in use before that,
+// whether or not it exceeded the budget.
 //
 // Sessions are terminated, not cancelled: a cancel does nothing to a session
-// that sits idle with an open cursor, and its files would stay.
+// that sits idle with an open cursor, and its files would stay. The CASE keeps
+// the terminate call from being evaluated for sessions the budget has room for.
 const postgresTempOverageSQL = `WITH spill AS (
   SELECT substring(name from '^pgsql_tmp([0-9]+)\.')::int AS pid, sum(size) AS bytes
   FROM pg_ls_tmpdir() GROUP BY 1
@@ -39,8 +41,9 @@ const postgresTempOverageSQL = `WITH spill AS (
          coalesce(sum(bytes) OVER (ORDER BY bytes DESC, pid ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS larger
   FROM spill WHERE pid IS NOT NULL
 )
-SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)), coalesce(max(total), 0)
-FROM ranked WHERE total - larger > %d`
+SELECT count(*) FILTER (WHERE CASE WHEN total - larger > %d THEN pg_terminate_backend(pid) ELSE false END),
+       coalesce(max(total), 0)
+FROM ranked`
 
 // parsePostgresTempOverage reads the "ended|bytes" row the query returns.
 func parsePostgresTempOverage(output string) (int, int64, error) {
@@ -59,20 +62,34 @@ func parsePostgresTempOverage(output string) (int, int64, error) {
 	return endedCount, totalBytes, nil
 }
 
-// EnforcePostgresTempBudget ends the sessions of a running PostgreSQL container
-// that hold the most temporary file space when all sessions together exceed the
-// plan's budget. It reports how many sessions were ended and how much space was
-// in use at that moment; both are zero while the database is within its budget.
-func (p *DockerProvisioner) EnforcePostgresTempBudget(ctx context.Context, containerID string, diskBytes int64) (int, int64, error) {
+// PostgresTempUsage is one reading of a database's temporary files.
+type PostgresTempUsage struct {
+	UsedBytes   int64 // held by all sessions together when the reading was taken
+	BudgetBytes int64 // what the plan allows them together
+	Ended       int   // sessions ended to get back under the budget
+}
+
+// Climbing reports that the database is using enough of its budget to be worth
+// looking at again soon, before it can run far past it.
+func (u PostgresTempUsage) Climbing() bool {
+	return u.BudgetBytes > 0 && u.UsedBytes >= u.BudgetBytes/4
+}
+
+// EnforcePostgresTempBudget reads the temporary file space all sessions of a
+// running PostgreSQL container hold together, and ends the sessions holding
+// the most when that exceeds the plan's budget.
+func (p *DockerProvisioner) EnforcePostgresTempBudget(ctx context.Context, containerID string, diskBytes int64) (PostgresTempUsage, error) {
+	usage := PostgresTempUsage{BudgetBytes: postgresTempBudgetBytes(diskBytes)}
 	session, err := p.postgresSession(ctx, containerID)
 	if err != nil {
-		return 0, 0, err
+		return usage, err
 	}
-	output, err := session(ctx, fmt.Sprintf(postgresTempOverageSQL, postgresTempBudgetBytes(diskBytes)))
+	output, err := session(ctx, fmt.Sprintf(postgresTempOverageSQL, usage.BudgetBytes))
 	if err != nil {
-		return 0, 0, fmt.Errorf("failed to read temporary file usage: %w", err)
+		return usage, fmt.Errorf("failed to read temporary file usage: %w", err)
 	}
-	return parsePostgresTempOverage(output)
+	usage.Ended, usage.UsedBytes, err = parsePostgresTempOverage(output)
+	return usage, err
 }
 
 // postgresSuperuser returns the role the container was initialised with. It is
