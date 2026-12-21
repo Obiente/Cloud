@@ -76,49 +76,48 @@ func (r *pgCancelRegistry) lookup(key pgCancelKey) []string {
 }
 
 // relayPgStartup forwards backend messages to the client until the session is
-// ready for queries and returns the cancel key the backend announced on the way.
+// ready for queries. It calls announce with the cancel key the backend issues
+// before that key, and the ReadyForQuery that follows it, reach the client, so
+// a cancel request can never arrive ahead of its key being known.
 // Every byte read is forwarded, so the caller can continue with a plain copy.
-func relayPgStartup(client io.Writer, backend io.Reader) (pgCancelKey, bool, error) {
-	var key pgCancelKey
-	found := false
+func relayPgStartup(client io.Writer, backend io.Reader, announce func(pgCancelKey)) error {
 	header := make([]byte, 5)
 	for {
 		if _, err := io.ReadFull(backend, header); err != nil {
-			return key, false, err
+			return err
 		}
 		length := binary.BigEndian.Uint32(header[1:5])
 		if length < 4 {
 			// Not message framing this proxy knows. Stop looking and let the bytes through.
 			_, err := client.Write(header)
-			return key, false, err
+			return err
 		}
 		bodyLen := int64(length) - 4
 		if bodyLen <= pgStartupCoalesceLimit {
 			message := make([]byte, 5+bodyLen)
 			copy(message, header)
 			if _, err := io.ReadFull(backend, message[5:]); err != nil {
-				return key, false, err
+				return err
 			}
 			if header[0] == 'K' && length == pgBackendKeyDataLen {
-				key = pgCancelKey{
+				announce(pgCancelKey{
 					processID: binary.BigEndian.Uint32(message[5:9]),
 					secretKey: binary.BigEndian.Uint32(message[9:13]),
-				}
-				found = true
+				})
 			}
 			if _, err := client.Write(message); err != nil {
-				return key, false, err
+				return err
 			}
 		} else {
 			if _, err := client.Write(header); err != nil {
-				return key, false, err
+				return err
 			}
 			if _, err := io.CopyN(client, backend, bodyLen); err != nil {
-				return key, false, err
+				return err
 			}
 		}
 		if header[0] == 'Z' {
-			return key, found, nil
+			return nil
 		}
 	}
 }
@@ -136,12 +135,17 @@ func (p *Proxy) relayPostgres(client, backend net.Conn, backendAddr string) {
 
 	go func() {
 		defer func() { done <- struct{}{} }()
-		key, found, err := relayPgStartup(client, backend)
-		if err == nil {
-			if found {
-				p.pgCancels.add(key, backendAddr)
-				defer p.pgCancels.remove(key, backendAddr)
+		var keys []pgCancelKey
+		defer func() {
+			for _, key := range keys {
+				p.pgCancels.remove(key, backendAddr)
 			}
+		}()
+		err := relayPgStartup(client, backend, func(key pgCancelKey) {
+			p.pgCancels.add(key, backendAddr)
+			keys = append(keys, key)
+		})
+		if err == nil {
 			_, _ = io.Copy(client, backend)
 		}
 		closeWrite(client)

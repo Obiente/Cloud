@@ -41,6 +41,50 @@ func pgStartupReply(key pgCancelKey) []byte {
 	return reply
 }
 
+// relayStartup runs the startup relay and collects the keys it announces.
+func relayStartup(client io.Writer, backend io.Reader) ([]pgCancelKey, error) {
+	var keys []pgCancelKey
+	err := relayPgStartup(client, backend, func(key pgCancelKey) { keys = append(keys, key) })
+	return keys, err
+}
+
+// keyOrderWriter records whether the cancel key was known when each message
+// reached the client.
+type keyOrderWriter struct {
+	known   func() bool
+	written []byte
+	early   []byte
+}
+
+func (w *keyOrderWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && (p[0] == 'K' || p[0] == 'Z') && !w.known() {
+		w.early = append(w.early, p[0])
+	}
+	w.written = append(w.written, p...)
+	return len(p), nil
+}
+
+func TestRelayPgStartupAnnouncesTheKeyBeforeTheClientCanUseIt(t *testing.T) {
+	key := pgCancelKey{processID: 11, secretKey: 22}
+	known := false
+	client := &keyOrderWriter{known: func() bool { return known }}
+	err := relayPgStartup(client, bytes.NewReader(pgStartupReply(key)), func(got pgCancelKey) {
+		if got != key {
+			t.Errorf("announced %+v, want %+v", got, key)
+		}
+		known = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !known {
+		t.Fatal("the key was never announced")
+	}
+	if len(client.early) != 0 {
+		t.Fatalf("messages %q reached the client before the key was announced", client.early)
+	}
+}
+
 func TestRelayPgStartupFindsTheCancelKeyAndForwardsEveryByte(t *testing.T) {
 	key := pgCancelKey{processID: 4321, secretKey: 0xDEADBEEF}
 	startup := pgStartupReply(key)
@@ -48,12 +92,12 @@ func TestRelayPgStartupFindsTheCancelKeyAndForwardsEveryByte(t *testing.T) {
 	backend := bytes.NewReader(append(append([]byte(nil), startup...), afterReady...))
 
 	var client bytes.Buffer
-	got, found, err := relayPgStartup(&client, backend)
+	keys, err := relayStartup(&client, backend)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !found || got != key {
-		t.Fatalf("cancel key = %+v (found %v), want %+v", got, found, key)
+	if len(keys) != 1 || keys[0] != key {
+		t.Fatalf("cancel keys = %+v, want only %+v", keys, key)
 	}
 	if !bytes.Equal(client.Bytes(), startup) {
 		t.Fatalf("client received %d bytes, want the %d startup bytes unchanged", client.Len(), len(startup))
@@ -71,12 +115,12 @@ func TestRelayPgStartupForwardsLargeMessages(t *testing.T) {
 	startup = append(startup, pgBackendMessage('Z', []byte{'I'})...)
 
 	var client bytes.Buffer
-	got, found, err := relayPgStartup(&client, bytes.NewReader(startup))
+	keys, err := relayStartup(&client, bytes.NewReader(startup))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !found || got != key {
-		t.Fatalf("cancel key = %+v (found %v), want %+v", got, found, key)
+	if len(keys) != 1 || keys[0] != key {
+		t.Fatalf("cancel keys = %+v, want only %+v", keys, key)
 	}
 	if !bytes.Equal(client.Bytes(), startup) {
 		t.Fatal("large startup message was not forwarded unchanged")
@@ -87,9 +131,9 @@ func TestRelayPgStartupReportsAFailedLogin(t *testing.T) {
 	refused := pgBackendMessage('E', []byte("SFATAL\x00C28P01\x00Mpassword authentication failed\x00\x00"))
 
 	var client bytes.Buffer
-	_, found, err := relayPgStartup(&client, bytes.NewReader(refused))
-	if err == nil || found {
-		t.Fatalf("found %v, err %v; want an error once the backend hangs up", found, err)
+	keys, err := relayStartup(&client, bytes.NewReader(refused))
+	if err == nil || len(keys) != 0 {
+		t.Fatalf("keys %v, err %v; want an error once the backend hangs up", keys, err)
 	}
 	if !bytes.Equal(client.Bytes(), refused) {
 		t.Fatal("the backend's error did not reach the client")
@@ -101,9 +145,9 @@ func TestRelayPgStartupLetsUnknownFramingThrough(t *testing.T) {
 	backend := bytes.NewReader(stream)
 
 	var client bytes.Buffer
-	_, found, err := relayPgStartup(&client, backend)
-	if err != nil || found {
-		t.Fatalf("found %v, err %v; want the relay to step aside", found, err)
+	keys, err := relayStartup(&client, backend)
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("keys %v, err %v; want the relay to step aside", keys, err)
 	}
 	rest, _ := io.ReadAll(backend)
 	if !bytes.Equal(append(client.Bytes(), rest...), stream) {
@@ -226,13 +270,10 @@ func TestPostgresCancelRequestReachesTheBackendOfItsSession(t *testing.T) {
 		t.Fatal("the client did not receive the backend's startup reply unchanged")
 	}
 
-	// The key is registered right after ReadyForQuery has been written to the client.
-	deadline := time.Now().Add(5 * time.Second)
-	for len(p.pgCancels.lookup(key)) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the session's cancel key was never registered")
-		}
-		time.Sleep(time.Millisecond)
+	// The key is registered before the client sees ReadyForQuery, so a cancel
+	// sent right away finds it.
+	if got := p.pgCancels.lookup(key); len(got) != 1 || got[0] != backend.addr() {
+		t.Fatalf("cancel key registered for %v when the client became ready, want %s", got, backend.addr())
 	}
 
 	// Through the public entry point, as a client's second connection would send it.
