@@ -75,10 +75,15 @@ func PreserveLegacyVPSSuspension(ctx context.Context, db *gorm.DB, id string) er
 	return err
 }
 
+// vpsObservedStatusExpr keeps a suspended status and otherwise takes the observed one.
+// The CASE results are cast because PostgreSQL types bare parameters there as text,
+// which the integer status column rejects.
+const vpsObservedStatusExpr = "CASE WHEN status = ? OR EXISTS (SELECT 1 FROM vps_suspensions WHERE vps_id = ?) THEN CAST(? AS INTEGER) ELSE CAST(? AS INTEGER) END"
+
 // UpdateVPSObservedStatus never lets a delayed hypervisor response remove a suspension.
 func UpdateVPSObservedStatus(ctx context.Context, db *gorm.DB, id string, status int32) error {
 	return db.WithContext(ctx).Model(&VPSInstance{}).Where("id = ?", id).Updates(map[string]interface{}{
-		"status":     gorm.Expr("CASE WHEN status = ? OR EXISTS (SELECT 1 FROM vps_suspensions WHERE vps_id = ?) THEN ? ELSE ? END", int32(vpsv1.VPSStatus_SUSPENDED), id, int32(vpsv1.VPSStatus_SUSPENDED), status),
+		"status":     gorm.Expr(vpsObservedStatusExpr, int32(vpsv1.VPSStatus_SUSPENDED), id, int32(vpsv1.VPSStatus_SUSPENDED), status),
 		"updated_at": time.Now(),
 	}).Error
 }
