@@ -43,6 +43,12 @@ func (p *Proxy) handlePostgres(clientConn net.Conn) {
 		}
 	}
 
+	// A CancelRequest carries no database name. It goes to the backend that issued its key.
+	if len(msg) == pgCancelRequestLen && binary.BigEndian.Uint32(msg[4:8]) == pgCancelRequestCode {
+		p.forwardPgCancel(msg)
+		return
+	}
+
 	// Parse StartupMessage
 	if len(msg) < 8 {
 		logger.Debug("PostgreSQL startup message too short")
@@ -113,8 +119,8 @@ func (p *Proxy) handlePostgres(clientConn net.Conn) {
 		return
 	}
 
-	// Bidirectional forwarding
-	p.bidirectionalCopy(clientConn, backendConn)
+	// Bidirectional forwarding, remembering the session's cancel key
+	p.relayPostgres(clientConn, backendConn, backendAddr)
 }
 
 // readPgMessage reads a PostgreSQL protocol message (length-prefixed)
