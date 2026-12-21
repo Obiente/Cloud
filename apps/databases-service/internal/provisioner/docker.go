@@ -4,7 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
+	"sync"
 	"time"
+
+	"github.com/moby/moby/api/types/container"
 
 	"github.com/obiente/cloud/apps/shared/pkg/database"
 	"github.com/obiente/cloud/apps/shared/pkg/docker"
@@ -14,6 +18,10 @@ import (
 // DockerProvisioner handles database provisioning using Docker
 type DockerProvisioner struct {
 	client *docker.Client
+
+	// tempLimitSettled records containers whose PostgreSQL temp file limit has
+	// been confirmed, so the periodic sweep does not exec into them again.
+	tempLimitSettled sync.Map
 }
 
 // DatabaseConfig contains configuration for a new database
@@ -137,6 +145,7 @@ func (p *DockerProvisioner) ProvisionDatabase(ctx context.Context, cfg *Database
 			fmt.Sprintf("POSTGRES_PASSWORD=%s", cfg.Password),
 			fmt.Sprintf("POSTGRES_DB=%s", cfg.DatabaseID),
 		)
+		cmd = []string{"postgres", "-c", fmt.Sprintf("temp_file_limit=%dkB", postgresTempFileLimitKB(cfg.DiskBytes))}
 	case DatabaseType_MYSQL, DatabaseType_MARIADB:
 		env = append(env,
 			fmt.Sprintf("MYSQL_USER=%s", cfg.Username),
@@ -165,6 +174,9 @@ func (p *DockerProvisioner) ProvisionDatabase(ctx context.Context, cfg *Database
 		// PortBindings: nil,
 		Networks:      []string{"obiente-databases"},
 		RestartPolicy: "unless-stopped",
+		NanoCPUs:      databaseNanoCPUs(cfg.CPUCores),
+		MemoryBytes:   databaseMemoryLimit(cfg.MemoryBytes),
+		PidsLimit:     databasePidsLimit,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create database container: %w", err)
@@ -186,6 +198,47 @@ func (p *DockerProvisioner) ProvisionDatabase(ctx context.Context, cfg *Database
 		NodeHostname: node.Hostname,
 		NodeIP:       node.IP,
 	}, nil
+}
+
+// Managed databases share a node with the control plane and with every other
+// tenant. Without ceilings, a single runaway query can take all CPUs and fill
+// the node's disk with sort spill files, which stalls the Docker daemon and
+// takes unrelated services down with it.
+const (
+	defaultDatabaseCPUCores    = 1.0
+	defaultDatabaseMemoryBytes = 2 << 30
+	databasePidsLimit          = 2048
+
+	minPostgresTempFileLimitKB = 256 << 10 // 256 MiB
+	maxPostgresTempFileLimitKB = 4 << 20   // 4 GiB
+)
+
+func databaseNanoCPUs(cores float64) int64 {
+	if cores <= 0 {
+		cores = defaultDatabaseCPUCores
+	}
+	return int64(cores * 1e9)
+}
+
+func databaseMemoryLimit(bytes int64) int64 {
+	if bytes <= 0 {
+		return defaultDatabaseMemoryBytes
+	}
+	return bytes
+}
+
+// postgresTempFileLimitKB bounds the temporary files one backend may hold to a
+// twentieth of the plan's disk. PostgreSQL has no limit by default, and temp
+// files are not counted in the database size the platform bills and enforces.
+func postgresTempFileLimitKB(diskBytes int64) int64 {
+	limit := diskBytes / 20 / 1024
+	if limit < minPostgresTempFileLimitKB {
+		return minPostgresTempFileLimitKB
+	}
+	if limit > maxPostgresTempFileLimitKB {
+		return maxPostgresTempFileLimitKB
+	}
+	return limit
 }
 
 // DeprovisionDatabase stops and removes a database container
@@ -306,6 +359,125 @@ func (p *DockerProvisioner) ReconcileContainer(ctx context.Context, containerID 
 	}
 
 	return nil
+}
+
+// EnforceLimits brings an existing database container in line with its plan.
+// A container keeps the ceilings it was created with, so a database that was
+// provisioned before limits existed, or whose plan changed since, has to be
+// corrected in place. It reports whether anything was changed.
+func (p *DockerProvisioner) EnforceLimits(ctx context.Context, containerID string, cfg *DatabaseConfig) (bool, error) {
+	inspect, err := p.client.ContainerInspect(ctx, containerID)
+	if err != nil {
+		return false, fmt.Errorf("failed to inspect container %s: %w", containerID, err)
+	}
+
+	want := desiredResourceLimits(cfg)
+	changed := false
+	if inspect.HostConfig == nil || !resourceLimitsMatch(inspect.HostConfig.Resources, want) {
+		if err := p.client.UpdateContainerResources(ctx, containerID, want.nanoCPUs, want.memoryBytes, want.pidsLimit); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+
+	if cfg.Type != DatabaseType_POSTGRESQL || inspect.Config == nil {
+		return changed, nil
+	}
+	if commandSetsTempFileLimit(inspect.Config.Cmd) {
+		return changed, nil
+	}
+	if inspect.State == nil || !inspect.State.Running {
+		// The setting lives in the data directory and needs a running server.
+		// The next sweep after the database starts applies it.
+		return changed, nil
+	}
+	if _, settled := p.tempLimitSettled.Load(containerID); settled {
+		return changed, nil
+	}
+	set, err := p.ensurePostgresTempFileLimit(ctx, containerID, containerEnvValue(inspect.Config.Env, "POSTGRES_USER"), postgresTempFileLimitKB(cfg.DiskBytes))
+	if err != nil {
+		return changed, err
+	}
+	p.tempLimitSettled.Store(containerID, struct{}{})
+	return changed || set, nil
+}
+
+// ensurePostgresTempFileLimit bounds temporary files on a server that still
+// runs with PostgreSQL's unlimited default. A limit that is already set, for
+// example a tighter one chosen by an operator, is left alone.
+func (p *DockerProvisioner) ensurePostgresTempFileLimit(ctx context.Context, containerID, superuser string, limitKB int64) (bool, error) {
+	if superuser == "" {
+		superuser = "postgres"
+	}
+	psql := []string{"psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", superuser, "-d", "postgres"}
+
+	current, err := p.client.ContainerExecRun(ctx, containerID, append(append([]string{}, psql...), "-c", "SHOW temp_file_limit"))
+	if err != nil {
+		return false, fmt.Errorf("failed to read temp_file_limit: %w", err)
+	}
+	if strings.TrimSpace(current) != "-1" {
+		return false, nil
+	}
+
+	_, err = p.client.ContainerExecRun(ctx, containerID, append(append([]string{}, psql...),
+		"-c", fmt.Sprintf("ALTER SYSTEM SET temp_file_limit = '%dkB'", limitKB),
+		"-c", "SELECT pg_reload_conf()",
+	))
+	if err != nil {
+		return false, fmt.Errorf("failed to set temp_file_limit: %w", err)
+	}
+	return true, nil
+}
+
+// LocalContainerStates returns the runtime state of every managed database
+// container on this node, keyed by container ID.
+func (p *DockerProvisioner) LocalContainerStates(ctx context.Context) (map[string]string, error) {
+	return p.client.ManagedDatabaseContainerStates(ctx)
+}
+
+type resourceLimits struct {
+	nanoCPUs    int64
+	memoryBytes int64
+	pidsLimit   int64
+}
+
+func desiredResourceLimits(cfg *DatabaseConfig) resourceLimits {
+	return resourceLimits{
+		nanoCPUs:    databaseNanoCPUs(cfg.CPUCores),
+		memoryBytes: databaseMemoryLimit(cfg.MemoryBytes),
+		pidsLimit:   databasePidsLimit,
+	}
+}
+
+func resourceLimitsMatch(current container.Resources, want resourceLimits) bool {
+	if current.NanoCPUs != want.nanoCPUs {
+		return false
+	}
+	if current.Memory != want.memoryBytes || current.MemorySwap != want.memoryBytes {
+		return false
+	}
+	return current.PidsLimit != nil && *current.PidsLimit == want.pidsLimit
+}
+
+// commandSetsTempFileLimit reports whether the container was started with the
+// limit on its command line, which is how new databases get it.
+func commandSetsTempFileLimit(cmd []string) bool {
+	for _, arg := range cmd {
+		if strings.HasPrefix(strings.TrimSpace(arg), "temp_file_limit=") {
+			return true
+		}
+	}
+	return false
+}
+
+func containerEnvValue(env []string, key string) string {
+	prefix := key + "="
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			return strings.TrimPrefix(entry, prefix)
+		}
+	}
+	return ""
 }
 
 // Close closes the Docker client

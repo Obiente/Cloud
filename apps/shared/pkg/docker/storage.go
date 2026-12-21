@@ -13,7 +13,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+)
+
+const (
+	storageProbePrefix = "obiente-storage-"
+	storageProbeLabel  = "cloud.obiente.storage-probe=true"
+	// A probe runs `du` for at most a few minutes; anything older that is not
+	// running was abandoned by an interrupted measurement.
+	storageProbeStaleAge     = 15 * time.Minute
+	storageProbeReapInterval = 10 * time.Minute
 )
 
 // StorageInfo separates immutable images from tenant volume and writable-layer bytes.
@@ -74,21 +84,27 @@ func storageProbeArgs(name string, m storageMount) ([]string, error) {
 	if strings.ContainsAny(m.source, ",\x00\r\n") || m.source == "" {
 		return nil, fmt.Errorf("unsupported storage mount source")
 	}
-	return []string{"run", "--rm", "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL", "--cap-add", "DAC_READ_SEARCH", "--security-opt", "no-new-privileges", "--pids-limit", "16", "--memory", "64m", "--cpus", "0.25", "--mount", "type=" + m.kind + ",source=" + m.source + ",target=/data,readonly", "busybox:1.37.0", "du", "-sk", "/data"}, nil
+	return []string{"run", "--rm", "--name", name, "--label", storageProbeLabel, "--network", "none", "--read-only", "--cap-drop", "ALL", "--cap-add", "DAC_READ_SEARCH", "--security-opt", "no-new-privileges", "--pids-limit", "16", "--memory", "64m", "--cpus", "0.25", "--mount", "type=" + m.kind + ",source=" + m.source + ",target=/data,readonly", "busybox:1.37.0", "du", "-sk", "/data"}, nil
 }
 func measureStorageMount(ctx context.Context, m storageMount) (int64, error) {
-	name := "obiente-storage-" + uuid.NewString()
+	name := storageProbePrefix + uuid.NewString()
 	args, err := storageProbeArgs(name, m)
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = exec.CommandContext(cleanup, "docker", "rm", "-f", name).Run()
-	}()
+	reapStaleStorageProbes()
 	output, err := exec.CommandContext(ctx, "docker", args...).Output()
+	removeStorageProbe(name)
 	if err != nil {
+		// An interrupted `docker run` can leave the daemon still creating the
+		// container, so the removal above may have run before it existed.
+		// Without these retries it stays behind in the "created" state forever.
+		go func() {
+			for _, wait := range []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute} {
+				time.Sleep(wait)
+				removeStorageProbe(name)
+			}
+		}()
 		return 0, fmt.Errorf("measure daemon storage: %w", err)
 	}
 	fields := strings.Fields(string(output))
@@ -100,6 +116,68 @@ func measureStorageMount(ctx context.Context, m storageMount) (int64, error) {
 		return 0, fmt.Errorf("invalid storage measurement")
 	}
 	return blocks * 1024, nil
+}
+
+func removeStorageProbe(name string) {
+	cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(cleanup, "docker", "rm", "-f", name).Run()
+}
+
+var storageProbeReaper struct {
+	sync.Mutex
+	last time.Time
+}
+
+// reapStaleStorageProbes removes probe containers abandoned by any earlier
+// measurement, including ones from a previous process. It runs in the
+// background at most once per storageProbeReapInterval.
+func reapStaleStorageProbes() {
+	storageProbeReaper.Lock()
+	if time.Since(storageProbeReaper.last) < storageProbeReapInterval {
+		storageProbeReaper.Unlock()
+		return
+	}
+	storageProbeReaper.last = time.Now()
+	storageProbeReaper.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		output, err := exec.CommandContext(ctx, "docker", "ps", "-a", "--no-trunc",
+			"--filter", "name="+storageProbePrefix,
+			"--filter", "status=created", "--filter", "status=exited", "--filter", "status=dead",
+			"--format", "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}").Output()
+		if err != nil {
+			return
+		}
+		ids := staleStorageProbeIDs(string(output), time.Now(), storageProbeStaleAge)
+		// Small batches keep the cleanup from loading the daemon it protects.
+		for len(ids) > 0 && ctx.Err() == nil {
+			n := min(len(ids), 20)
+			_ = exec.CommandContext(ctx, "docker", append([]string{"rm", "-f"}, ids[:n]...)...).Run()
+			ids = ids[n:]
+			time.Sleep(time.Second)
+		}
+	}()
+}
+
+// staleStorageProbeIDs picks probe containers older than minAge out of
+// `docker ps` output formatted as "ID<TAB>Names<TAB>CreatedAt".
+func staleStorageProbeIDs(psOutput string, now time.Time, minAge time.Duration) []string {
+	ids := []string{}
+	for _, line := range strings.Split(psOutput, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), "\t")
+		if len(fields) != 3 || !strings.HasPrefix(fields[1], storageProbePrefix) {
+			continue
+		}
+		created, err := time.Parse("2006-01-02 15:04:05 -0700 MST", fields[2])
+		if err != nil || now.Sub(created) < minAge {
+			continue
+		}
+		ids = append(ids, fields[0])
+	}
+	return ids
 }
 
 // CalculateStorage never reads Docker-host paths in the service filesystem and

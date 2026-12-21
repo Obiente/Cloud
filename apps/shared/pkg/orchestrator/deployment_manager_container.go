@@ -1596,7 +1596,7 @@ func (dm *DeploymentManager) createSwarmService(ctx context.Context, config *Dep
 	// Add restart policy
 	// For Swarm services, valid conditions are: none, on-failure, any
 	// Use "any" to always restart (closest to "unless-stopped" behavior)
-	args = append(args, "--restart-condition", "any")
+	args = append(args, swarmRestartPolicyArgs()...)
 
 	// Add update config with auto-rollback on failure
 	// This ensures that if a deployment update fails, Swarm automatically rolls back
@@ -2307,7 +2307,7 @@ func (dm *DeploymentManager) updateSwarmService(ctx context.Context, config *Dep
 	args = append(args, "--reserve-cpu", fmt.Sprintf("%.2f", reserveCPU))
 
 	// Update restart policy
-	args = append(args, "--restart-condition", "any")
+	args = append(args, swarmRestartPolicyArgs()...)
 
 	// Update config with start-first strategy (ensures zero-downtime)
 	args = append(args,
@@ -2682,6 +2682,20 @@ func inspectSwarmTaskSummary(ctx context.Context, swarmServiceName string) (swar
 		return swarmTaskSummary{}, fmt.Errorf("inspect service tasks: %w (%s)", err, strings.TrimSpace(string(output)))
 	}
 	return parseSwarmTaskSummary(string(output)), nil
+}
+
+// deploymentRestartDelay spaces out restarts of a tenant container. Swarm has
+// no restart backoff, so a container that exits immediately is otherwise
+// recreated every few seconds forever. Each cycle allocates a network
+// endpoint, a snapshot and a task record, and sustained churn of that kind
+// degrades the Docker daemon for every other workload on the node.
+const deploymentRestartDelay = 30 * time.Second
+
+func swarmRestartPolicyArgs() []string {
+	return []string{
+		"--restart-condition", "any",
+		"--restart-delay", deploymentRestartDelay.String(),
+	}
 }
 
 func swarmTaskFailureIsTerminal(policy swarmServiceRunPolicy, summary swarmTaskSummary) bool {

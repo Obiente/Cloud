@@ -103,6 +103,10 @@ type ContainerConfig struct {
 	RestartPolicy string // "no", "always", "unless-stopped", "on-failure"
 	Cmd           []string
 	Volumes       map[string]string // host:container
+	// Resource ceilings. Zero leaves the corresponding limit unset.
+	NanoCPUs    int64
+	MemoryBytes int64
+	PidsLimit   int64
 }
 
 // CreateContainer creates a new Docker container with the specified configuration
@@ -166,6 +170,7 @@ func (c *Client) CreateContainer(ctx context.Context, cfg *ContainerConfig) (str
 			PortBindings:  portBindings,
 			RestartPolicy: restartPolicy,
 			Binds:         buildBindMounts(cfg.Volumes),
+			Resources:     buildResourceLimits(cfg),
 		},
 		NetworkingConfig: &network.NetworkingConfig{
 			EndpointsConfig: buildNetworkConfig(cfg.Networks),
@@ -177,6 +182,46 @@ func (c *Client) CreateContainer(ctx context.Context, cfg *ContainerConfig) (str
 	}
 
 	return resp.ID, nil
+}
+
+// buildResourceLimits converts the configured ceilings into Docker resource
+// limits. Swap is pinned to the memory limit so the limit cannot be exceeded.
+func buildResourceLimits(cfg *ContainerConfig) container.Resources {
+	resources := container.Resources{}
+	if cfg.NanoCPUs > 0 {
+		resources.NanoCPUs = cfg.NanoCPUs
+	}
+	if cfg.MemoryBytes > 0 {
+		resources.Memory = cfg.MemoryBytes
+		resources.MemorySwap = cfg.MemoryBytes
+	}
+	if cfg.PidsLimit > 0 {
+		limit := cfg.PidsLimit
+		resources.PidsLimit = &limit
+	}
+	return resources
+}
+
+// UpdateContainerResources applies CPU, memory and process ceilings to an
+// existing container in place. A zero value leaves that ceiling untouched.
+func (c *Client) UpdateContainerResources(ctx context.Context, containerID string, nanoCPUs, memoryBytes, pidsLimit int64) error {
+	if c == nil || c.api == nil {
+		return ErrUninitialized
+	}
+
+	resources := buildResourceLimits(&ContainerConfig{
+		NanoCPUs:    nanoCPUs,
+		MemoryBytes: memoryBytes,
+		PidsLimit:   pidsLimit,
+	})
+	result, err := c.api.ContainerUpdate(ctx, containerID, client.ContainerUpdateOptions{Resources: &resources})
+	if err != nil {
+		return fmt.Errorf("docker: update container resources: %w", err)
+	}
+	for _, warning := range result.Warnings {
+		log.Printf("[Docker] Resource update warning for %s: %s", containerID, warning)
+	}
+	return nil
 }
 
 // buildBindMounts converts volume map to bind mount strings

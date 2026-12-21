@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -194,6 +195,7 @@ func (p *Proxy) acceptLoop(ln net.Listener, protocol string) {
 }
 
 func (p *Proxy) handleConnection(conn net.Conn, protocol string) {
+	defer recoverConnection(conn, protocol)
 	switch protocol {
 	case "postgresql":
 		p.handlePostgres(conn)
@@ -202,6 +204,25 @@ func (p *Proxy) handleConnection(conn net.Conn, protocol string) {
 	case "mongodb":
 		p.handleMongoDB(conn)
 	}
+}
+
+// recoverConnection keeps a panic in one client connection from taking down
+// the whole proxy, which would drop every other tenant's database sessions.
+// The listeners accept bytes from the public internet before authentication.
+func recoverConnection(conn net.Conn, protocol string) {
+	if r := recover(); r != nil {
+		logger.Error("Recovered from panic in %s connection from %s: %v\n%s", protocol, remoteAddr(conn), r, debug.Stack())
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+}
+
+func remoteAddr(conn net.Conn) string {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return "unknown"
+	}
+	return conn.RemoteAddr().String()
 }
 
 func (p *Proxy) refreshRoutes(ctx context.Context) {

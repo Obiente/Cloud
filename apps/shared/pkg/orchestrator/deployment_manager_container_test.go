@@ -1096,3 +1096,13 @@ func TestVolumeRootPreparationRollbackFinalizesBeforeUnlock(t *testing.T) {
 		t.Fatal("deployment volume lock remained held after finalization")
 	}
 }
+
+func TestSwarmRestartPolicyAlwaysRestartsWithDelay(t *testing.T) {
+	args := strings.Join(swarmRestartPolicyArgs(), " ")
+	if !strings.Contains(args, "--restart-condition any") {
+		t.Fatalf("deployments must restart after any exit, got %q", args)
+	}
+	if !strings.Contains(args, "--restart-delay 30s") {
+		t.Fatalf("deployments must not restart in a tight loop, got %q", args)
+	}
+}

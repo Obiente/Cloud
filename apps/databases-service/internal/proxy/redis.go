@@ -122,6 +122,7 @@ func (m *RedisPortManager) acceptLoop(ln net.Listener, port int, stopCh chan str
 		m.proxy.activeConns.Add(1)
 		go func() {
 			defer m.proxy.activeConns.Done()
+			defer recoverConnection(conn, "redis")
 			m.handleRedisConn(conn, port)
 		}()
 	}
