@@ -20,6 +20,11 @@ MAX_SERVICES=${MAX_SERVICES:-5}
 APPLY=0
 [ "${1:-}" = "--apply" ] && APPLY=1
 
+if [ "$(docker info --format '{{.Swarm.ControlAvailable}}' 2>/dev/null)" != "true" ]; then
+  echo "this node is not a Swarm manager, so services cannot be updated from here; nothing checked"
+  exit 0
+fi
+
 now=$(date +%s)
 services=()
 
@@ -45,7 +50,7 @@ while read -r id; do
   [ -z "$lost" ] && continue
 
   # A container whose task was shut down is the orphan reaper's business.
-  desired=$(docker inspect "$task" --format '{{.DesiredState}}' 2>/dev/null) || continue
+  desired=$(docker inspect --type task "$task" --format '{{.DesiredState}}' 2>/dev/null) || continue
   [ "$desired" = "running" ] || continue
 
   echo "lost endpoint: $service (container ${id:0:12}, no address on$lost)"

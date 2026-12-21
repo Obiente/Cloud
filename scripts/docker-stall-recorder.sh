@@ -24,7 +24,7 @@ capture() {
   local ms=$1 dir dpid cpid
   dir="$OUT_DIR/$(date -u +%Y%m%dT%H%M%SZ)"
   mkdir -p "$dir"
-  echo "exec_latency_ms=$ms" > "$dir/summary.txt"
+  echo "probe_latency_ms=$ms" > "$dir/summary.txt"
   date -u >> "$dir/summary.txt"
   uptime >> "$dir/summary.txt"
 
@@ -57,22 +57,23 @@ capture() {
   # Unhealthy containers and their last probe outputs.
   timeout 30 docker ps --filter health=unhealthy --format '{{.Names}} {{.Status}}' > "$dir/unhealthy.txt" 2>&1
 
-  logger -t docker-stall-recorder "docker exec latency ${ms}ms, diagnostics saved to $dir"
+  logger -t docker-stall-recorder "docker probe latency ${ms}ms, diagnostics saved to $dir"
 
   # Keep the newest $KEEP captures.
   ls -1dt "$OUT_DIR"/*/ 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -rf
 }
 
 while true; do
-  c=$(timeout "$PROBE_TIMEOUT_SEC" docker ps -q --filter "$PROBE_FILTER" 2>/dev/null | head -1)
+  # The probe is the container list plus an exec into the probe container. Both
+  # are timed, so a list that hangs counts as a stall, while a node that simply
+  # has no probe container answers quickly and is measured on the list alone.
   s=$(date +%s%3N)
+  c=$(timeout "$PROBE_TIMEOUT_SEC" docker ps -q --filter "$PROBE_FILTER" 2>/dev/null | head -1)
   if [ -n "$c" ]; then
     timeout "$PROBE_TIMEOUT_SEC" docker exec "$c" true >/dev/null 2>&1
   fi
   e=$(date +%s%3N)
   ms=$((e - s))
-  # An empty container list after a slow `docker ps` is itself a stall signal.
-  if [ -z "$c" ]; then ms=$((PROBE_TIMEOUT_SEC * 1000)); fi
 
   now=$(date +%s)
   if [ "$ms" -ge "$STALL_MS" ] && [ $((now - last_capture)) -ge "$MIN_GAP_SEC" ]; then

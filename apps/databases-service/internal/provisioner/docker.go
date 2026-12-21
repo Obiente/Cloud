@@ -22,6 +22,9 @@ type DockerProvisioner struct {
 	// postgresSettled records containers whose PostgreSQL server settings have
 	// been confirmed, so the periodic sweep does not exec into them again.
 	postgresSettled sync.Map
+	// postgresSuperusers caches the role each PostgreSQL container was
+	// initialised with.
+	postgresSuperusers sync.Map
 }
 
 // DatabaseConfig contains configuration for a new database
@@ -424,6 +427,7 @@ func (p *DockerProvisioner) ensurePostgresGuards(ctx context.Context, containerI
 	}
 
 	var statements []string
+	setTempLimit, setClientCheck := false, false
 	if tempLimitKB > 0 {
 		current, err := show("temp_file_limit")
 		if err != nil {
@@ -431,11 +435,13 @@ func (p *DockerProvisioner) ensurePostgresGuards(ctx context.Context, containerI
 		}
 		if current == "-1" {
 			statements = append(statements, fmt.Sprintf("ALTER SYSTEM SET temp_file_limit = '%dkB'", tempLimitKB))
+			setTempLimit = true
 		}
 	}
 	// Servers before PostgreSQL 14 do not have the setting and report an error.
 	if current, err := show("client_connection_check_interval"); err == nil && current == "0" {
 		statements = append(statements, fmt.Sprintf("ALTER SYSTEM SET client_connection_check_interval = '%s'", postgresClientCheckInterval))
+		setClientCheck = true
 	}
 	if len(statements) == 0 {
 		return false, nil
@@ -448,7 +454,52 @@ func (p *DockerProvisioner) ensurePostgresGuards(ctx context.Context, containerI
 	if _, err := p.client.ContainerExecRun(ctx, containerID, args); err != nil {
 		return false, fmt.Errorf("failed to apply server settings: %w", err)
 	}
+	// pg_reload_conf only reports that the reload signal was sent. The caller
+	// stops revisiting a container once this returns without error, so the
+	// settings are read back first.
+	if err := awaitPostgresGuards(ctx, show, setTempLimit, setClientCheck, postgresReloadCheckDelay); err != nil {
+		return true, err
+	}
 	return true, nil
+}
+
+const (
+	postgresReloadChecks     = 6
+	postgresReloadCheckDelay = 500 * time.Millisecond
+)
+
+// awaitPostgresGuards waits for a configuration reload to reach new sessions
+// and fails when a guard that was just written is still at its unguarded default.
+func awaitPostgresGuards(ctx context.Context, show func(string) (string, error), tempLimit, clientCheck bool, delay time.Duration) error {
+	pending := ""
+	for attempt := 0; attempt < postgresReloadChecks; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if pending = postgresGuardPending(show, tempLimit, clientCheck); pending == "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s was written but is not in effect", pending)
+}
+
+// postgresGuardPending names a guard that is still at its unguarded default.
+func postgresGuardPending(show func(string) (string, error), tempLimit, clientCheck bool) string {
+	if tempLimit {
+		if value, err := show("temp_file_limit"); err != nil || value == "-1" {
+			return "temp_file_limit"
+		}
+	}
+	if clientCheck {
+		if value, err := show("client_connection_check_interval"); err != nil || value == "0" {
+			return "client_connection_check_interval"
+		}
+	}
+	return ""
 }
 
 // LocalContainerStates returns the runtime state of every managed database

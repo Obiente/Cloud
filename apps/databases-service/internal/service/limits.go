@@ -14,6 +14,11 @@ const (
 	limitEnforcementInitialDelay = 30 * time.Second
 	limitEnforcementInterval     = 15 * time.Minute
 	limitEnforcementTimeout      = 5 * time.Minute
+
+	// Temporary files grow within seconds, so their budget is checked far more
+	// often than the limits that only change with the plan.
+	tempBudgetInterval = 30 * time.Second
+	tempBudgetTimeout  = 20 * time.Second
 )
 
 // databasePlan is the resource allowance a database is entitled to.
@@ -68,6 +73,66 @@ func (s *Service) StartLimitEnforcer(ctx context.Context) {
 			}
 		}
 	}()
+	go func() {
+		ticker := time.NewTicker(tempBudgetInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.enforceTempBudgets(ctx)
+			}
+		}
+	}()
+}
+
+// enforceTempBudgets keeps the temporary files of each PostgreSQL database on
+// this node within its plan's budget. The per-session limit cannot do that on
+// its own: many sessions that each stay under it can still fill the disk.
+func (s *Service) enforceTempBudgets(ctx context.Context) {
+	sweepCtx, cancel := context.WithTimeout(ctx, tempBudgetTimeout)
+	defer cancel()
+
+	localContainers, err := s.provisioner.LocalContainerStates(sweepCtx)
+	if err != nil {
+		logger.Debug("Temporary file budget check skipped: %v", err)
+		return
+	}
+	running := false
+	for _, state := range localContainers {
+		if state == "running" {
+			running = true
+			break
+		}
+	}
+	if !running {
+		return
+	}
+
+	var instances []database.DatabaseInstance
+	if err := database.DB.WithContext(sweepCtx).
+		Where("deleted_at IS NULL AND type = ? AND instance_id IS NOT NULL AND instance_id <> ''", int32(provisioner.DatabaseType_POSTGRESQL)).
+		Find(&instances).Error; err != nil {
+		logger.Debug("Temporary file budget check skipped: %v", err)
+		return
+	}
+
+	for i := range instances {
+		inst := &instances[i]
+		if localContainers[*inst.InstanceID] != "running" {
+			continue
+		}
+		plan, _ := effectiveDatabasePlan(inst)
+		ended, usedBytes, err := s.provisioner.EnforcePostgresTempBudget(sweepCtx, *inst.InstanceID, plan.diskBytes)
+		if err != nil {
+			logger.Debug("Temporary file budget check failed for database %s: %v", inst.ID, err)
+			continue
+		}
+		if ended > 0 {
+			logger.Warn("Database %s held %d MiB of temporary files across its sessions; ended the %d largest to return it to its budget", inst.ID, usedBytes>>20, ended)
+		}
+	}
 }
 
 func (s *Service) enforceDatabaseLimits(ctx context.Context) {
