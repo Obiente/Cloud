@@ -2390,8 +2390,27 @@ func (dm *DeploymentManager) waitForSwarmServiceConverged(ctx context.Context, d
 	if policy.desiredReplicas > 0 {
 		requiredRunning = policy.desiredReplicas
 	}
+	// A deployment restarts after any exit, so Swarm never calls a service
+	// whose container keeps stopping failed, and a task nothing can schedule
+	// stays pending for good. Both must end the wait: the caller holds the
+	// deployment in its building state until this returns.
+	alreadyEnded, err := inspectEndedSwarmTasks(ctx, swarmServiceName)
+	if err != nil {
+		return nil, err
+	}
+	startFailures := newSwarmStartFailureWatch(alreadyEnded)
+	started := time.Now()
+	timeout := swarmRolloutTimeout()
 	rollbackDiagnostics := ""
 	for {
+		if timeout > 0 && time.Since(started) > timeout {
+			return nil, &SwarmRolloutError{
+				ServiceName: swarmServiceName,
+				State:       "timeout",
+				Message:     fmt.Sprintf("the service was still not running %s after the rollout began", timeout),
+				Diagnostics: dm.collectSwarmRolloutDiagnostics(ctx, deploymentID, swarmServiceName),
+			}
+		}
 		if policy.global {
 			policy, err = inspectSwarmServiceRunPolicy(ctx, swarmServiceName)
 			if err != nil {
@@ -2431,6 +2450,20 @@ func (dm *DeploymentManager) waitForSwarmServiceConverged(ctx context.Context, d
 						ServiceName: swarmServiceName,
 						State:       "failed",
 						Message:     "current Swarm task generation failed before reaching the desired replica count",
+						Diagnostics: dm.collectSwarmRolloutDiagnostics(ctx, deploymentID, swarmServiceName),
+					}
+				}
+			}
+			if !policy.job && summary.running < requiredRunning {
+				ended, endedErr := inspectEndedSwarmTasks(ctx, swarmServiceName)
+				if endedErr != nil {
+					return nil, endedErr
+				}
+				if failures := startFailures.observe(ended); failures >= swarmRolloutStartFailureLimit {
+					return nil, &SwarmRolloutError{
+						ServiceName: swarmServiceName,
+						State:       "failed",
+						Message:     fmt.Sprintf("the container stopped %d times shortly after starting and never stayed up", failures),
 						Diagnostics: dm.collectSwarmRolloutDiagnostics(ctx, deploymentID, swarmServiceName),
 					}
 				}

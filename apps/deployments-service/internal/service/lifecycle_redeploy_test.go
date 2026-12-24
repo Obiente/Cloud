@@ -20,6 +20,9 @@ type pausedRedeployStrategy struct {
 	started chan string
 	resume  chan struct{}
 	guard   chan error
+	// uninterruptible stands for a build step that does not notice that the
+	// build was cancelled and carries on to the rollout.
+	uninterruptible bool
 }
 
 type redeployNotificationTransport struct{ t *testing.T }
@@ -39,10 +42,15 @@ func (s *pausedRedeployStrategy) Build(ctx context.Context, deployment *database
 		return nil, err
 	}
 	s.started <- current.DesiredState
-	select {
-	case <-s.resume:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if s.uninterruptible {
+		<-s.resume
+		ctx = context.WithoutCancel(ctx)
+	} else {
+		select {
+		case <-s.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	// Use the actual materialization guard. With a later stop it must return
 	// before touching Docker, even though the queued build has now completed.
@@ -68,8 +76,13 @@ func TestTriggerStoppedDeploymentRecordsIntentBeforeBuildAndPreservesLaterStop(t
 	ctx := auth.WithSystemUser(context.Background())
 	background, cancel := context.WithCancel(context.Background())
 	service := NewService(background, database.NewDeploymentRepository(db, nil), nil, nil)
-	strategy := &pausedRedeployStrategy{started: make(chan string, 1), resume: make(chan struct{}), guard: make(chan error, 1)}
+	strategy := &pausedRedeployStrategy{started: make(chan string, 1), resume: make(chan struct{}), guard: make(chan error, 1), uninterruptible: true}
 	service.buildRegistry.Register(deploymentsv1.BuildStrategy_DOCKERFILE, strategy)
+	// The build in this test does not react to its cancellation, so the stop
+	// below would otherwise wait the full period for it.
+	previousWait := stopBuildCancellationWait
+	stopBuildCancellationWait = 50 * time.Millisecond
+	t.Cleanup(func() { stopBuildCancellationWait = previousWait })
 	var resumeOnce sync.Once
 	t.Cleanup(func() {
 		resumeOnce.Do(func() { close(strategy.resume) })
@@ -115,7 +128,8 @@ func TestTriggerStoppedDeploymentRecordsIntentBeforeBuildAndPreservesLaterStop(t
 	if connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("stop without runtime = %v", err)
 	}
-	// A rejected duplicate must not reinstate running intent for this build.
+	// The stop asked the build to end, but this one is still busy. A rejected
+	// duplicate must not reinstate running intent for it.
 	if _, err := service.TriggerDeployment(ctx, request); connect.CodeOf(err) != connect.CodeAborted {
 		t.Fatalf("duplicate trigger = %v", err)
 	}
@@ -127,5 +141,102 @@ func TestTriggerStoppedDeploymentRecordsIntentBeforeBuildAndPreservesLaterStop(t
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("build did not reach the materialization guard")
+	}
+}
+
+func TestStopCancelsTheRunningBuildSoTheDeploymentCanBeRedeployed(t *testing.T) {
+	previousTransport := http.DefaultTransport
+	http.DefaultTransport = redeployNotificationTransport{t}
+	t.Cleanup(func() { http.DefaultTransport = previousTransport })
+	db := newDeploymentServiceTestDB(t)
+	if err := db.AutoMigrate(&database.BuildLog{}, &database.DeploymentRouting{}); err != nil {
+		t.Fatal(err)
+	}
+	dep := database.Deployment{ID: "stop-during-build", OrganizationID: "org", DesiredState: "stopped", Status: int32(deploymentsv1.DeploymentStatus_STOPPED), BuildStrategy: int32(deploymentsv1.BuildStrategy_DOCKERFILE)}
+	if err := db.Create(&dep).Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx := auth.WithSystemUser(context.Background())
+	background, cancel := context.WithCancel(context.Background())
+	service := NewService(background, database.NewDeploymentRepository(db, nil), nil, nil)
+	strategy := &pausedRedeployStrategy{started: make(chan string, 1), resume: make(chan struct{}), guard: make(chan error, 1)}
+	service.buildRegistry.Register(deploymentsv1.BuildStrategy_DOCKERFILE, strategy)
+
+	leaseReleased := func() bool {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			var count int64
+			if err := db.Model(&database.DeploymentBuildControl{}).Where("deployment_id = ?", dep.ID).Count(&count).Error; err != nil {
+				t.Error(err)
+				return false
+			}
+			if count == 0 {
+				return true
+			}
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	buildStarted := func() {
+		t.Helper()
+		select {
+		case <-strategy.started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("build did not start")
+		}
+	}
+	stop := func() {
+		t.Helper()
+		// Without a runtime the stop cannot finish, but it has ended the build by then.
+		_, err := service.StopDeployment(ctx, connect.NewRequest(&deploymentsv1.StopDeploymentRequest{DeploymentId: dep.ID, OrganizationId: dep.OrganizationID}))
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("stop without runtime = %v", err)
+		}
+		if !leaseReleased() {
+			t.Fatal("the stopped build kept its lease")
+		}
+	}
+	t.Cleanup(func() {
+		defer cancel()
+		if !leaseReleased() {
+			t.Error("build did not release its lease")
+		}
+		globalBuildLogRegistry.mu.Lock()
+		streamer := globalBuildLogRegistry.streamers[dep.ID]
+		delete(globalBuildLogRegistry.streamers, dep.ID)
+		globalBuildLogRegistry.mu.Unlock()
+		if streamer != nil {
+			streamer.Close()
+		}
+	})
+
+	request := connect.NewRequest(&deploymentsv1.TriggerDeploymentRequest{DeploymentId: dep.ID})
+	if _, err := service.TriggerDeployment(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	buildStarted()
+	stop()
+
+	var stopped database.Deployment
+	if err := db.First(&stopped, "id = ?", dep.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stopped.Status != int32(deploymentsv1.DeploymentStatus_STOPPED) || stopped.DesiredState != "stopped" {
+		t.Fatalf("after stopping during the build: status %d, desired state %q; want stopped", stopped.Status, stopped.DesiredState)
+	}
+
+	// The deployment is free again: the fix can be built straight away.
+	if _, err := service.TriggerDeployment(ctx, request); err != nil {
+		t.Fatalf("redeploy after stopping the build: %v", err)
+	}
+	buildStarted()
+	stop()
+
+	select {
+	case err := <-strategy.guard:
+		t.Fatalf("a cancelled build went on to roll out: %v", err)
+	default:
 	}
 }

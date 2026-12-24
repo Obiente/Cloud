@@ -123,6 +123,7 @@ func main() {
 	qc := quota.NewChecker()
 	deploymentService := deploymentsvc.NewService(shutdownCtx, deploymentRepo, manager, qc)
 	deploymentService.StartPullRequestDeploymentJanitor(shutdownCtx)
+	deploymentService.StartAbandonedBuildRecovery(shutdownCtx)
 
 	// Register deployments service
 	deploymentsPath, deploymentsHandler := deploymentsv1connect.NewDeploymentServiceHandler(

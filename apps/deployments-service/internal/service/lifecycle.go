@@ -811,7 +811,7 @@ func (s *Service) finalizeInterruptedBuildHistory(buildID string, startedAt time
 	if err := database.DB.WithContext(statusCtx).Select("status").Where("id = ?", buildID).First(&current).Error; err != nil || (current.Status != 1 && current.Status != 2) {
 		return
 	}
-	message := "Build stopped because it was superseded or the deployment was removed."
+	message := "Build stopped because the deployment was stopped, superseded by a newer build or removed."
 	if err := s.buildHistoryRepo.UpdateBuildStatus(statusCtx, buildID, 4, int32(time.Since(startedAt).Seconds()), &message); err != nil {
 		logger.Warn("[TriggerDeployment] Failed to finalize interrupted build history %s: %v", buildID, err)
 	}
@@ -1261,6 +1261,7 @@ func (s *Service) StopDeployment(ctx context.Context, req *connect.Request[deplo
 	if err := s.repo.SetDesiredState(ctx, deploymentID, "stopped"); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("save deployment intent: %w", err))
 	}
+	s.stopDeploymentBuild(deploymentID)
 
 	shouldForward, targetNodeID, err := s.getDeploymentForwardTarget(ctx, deploymentID)
 	if err != nil {

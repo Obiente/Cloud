@@ -28,6 +28,10 @@ type activeDeploymentBuild struct {
 	cancel context.CancelFunc
 }
 
+// stopBuildCancellationWait is how long stopping a deployment waits for its
+// build to end before carrying on with the stop.
+var stopBuildCancellationWait = 5 * time.Second
+
 const (
 	deploymentBuildHeartbeatInterval  = 15 * time.Second
 	deploymentBuildHeartbeatTimeout   = 2 * time.Minute
@@ -200,7 +204,14 @@ func (s *Service) waitForDeploymentBuildRelease(ctx context.Context, deploymentI
 }
 
 func (s *Service) cancelDeploymentBuild(deploymentID string) error {
-	ctx, cancel := s.detachedContext(10 * time.Second)
+	return s.cancelDeploymentBuildWithin(deploymentID, 10*time.Second)
+}
+
+// cancelDeploymentBuildWithin asks the build of a deployment to stop and waits
+// up to the given time for its owner to let go of it. The request stays
+// recorded when the wait runs out, so the build still cannot deploy.
+func (s *Service) cancelDeploymentBuildWithin(deploymentID string, wait time.Duration) error {
+	ctx, cancel := s.detachedContext(wait)
 	defer cancel()
 	buildToken := ""
 	persistErr := withDistributedLock(ctx, "deployment-build:"+deploymentID, func() error {
@@ -256,6 +267,38 @@ func (s *Service) cancelDeploymentBuild(deploymentID string) error {
 			return fmt.Errorf("timed out waiting for build owner to acknowledge cancellation: %w", ctx.Err())
 		case <-ticker.C:
 		}
+	}
+}
+
+// stopDeploymentBuild ends the build of a deployment that is being stopped.
+// A build left running would hold the deployment in its building state, keep
+// a new build from starting and bring the runtime back once it finishes.
+//
+// The build owner may need longer than this call waits to let go, for example
+// while a build step is being killed. The cancellation stays recorded until it
+// does, so the build cannot deploy, and the marker is cleared afterwards so
+// the next build can start.
+func (s *Service) stopDeploymentBuild(deploymentID string) {
+	if err := s.cancelDeploymentBuildWithin(deploymentID, stopBuildCancellationWait); err != nil {
+		logger.Warn("[StopDeployment] Build of %s has not confirmed its cancellation yet: %v", deploymentID, err)
+	}
+	s.clearDeploymentBuildCancellationAfterAbort(deploymentID)
+
+	// The cancelled build can no longer record how it ended. Take the
+	// deployment out of its building state here, so it is not left there if
+	// removing the runtime fails afterwards; intent reconciliation skips
+	// deployments that are building and would never finish that removal.
+	ctx, cancel := s.detachedContext(10 * time.Second)
+	defer cancel()
+	result := database.DB.WithContext(ctx).Model(&database.Deployment{}).
+		Where("id = ? AND deleted_at IS NULL AND status IN ?", deploymentID, buildingDeploymentStatuses()).
+		Update("status", int32(deploymentsv1.DeploymentStatus_STOPPED))
+	if result.Error != nil {
+		logger.Warn("[StopDeployment] Failed to take %s out of its building state: %v", deploymentID, result.Error)
+		return
+	}
+	if result.RowsAffected > 0 && database.RedisClient != nil {
+		database.RedisClient.Delete(ctx, "deployment:"+deploymentID)
 	}
 }
 
