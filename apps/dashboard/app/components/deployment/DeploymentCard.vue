@@ -28,8 +28,8 @@
         <OuiBadge v-if="!loading" v-for="(group, idx) in deploymentGroups" :key="idx" variant="secondary" size="sm">
           {{ group }}
         </OuiBadge>
-        <OuiButton v-if="!loading && deployment && deployment.status === DeploymentStatus.RUNNING" variant="ghost"
-          size="sm" icon-only @click.stop="handleStop" title="Stop">
+        <OuiButton v-if="!loading && deployment && (deployment.status === DeploymentStatus.RUNNING || buildInProgress)" variant="ghost"
+          size="sm" icon-only @click.stop="handleStop" :title="buildInProgress ? 'Cancel the build and stop' : 'Stop'">
           <StopIcon class="h-3.5 w-3.5" />
         </OuiButton>
         <OuiButton v-if="!loading && deployment && deployment.status === DeploymentStatus.STOPPED" variant="ghost"
@@ -495,6 +495,13 @@ const containerStatusVariant = computed<"success" | "warning" | "danger">(() => 
   if (running === 0) return "danger";
   return "warning";
 });
+
+// Stopping a deployment also cancels the build it is in the middle of.
+const buildInProgress = computed(
+  () =>
+    props.deployment?.status === DeploymentStatus.BUILDING ||
+    props.deployment?.status === DeploymentStatus.DEPLOYING
+);
 
 const showProgress = computed(() => {
   if (!props.deployment || props.loading) return false;

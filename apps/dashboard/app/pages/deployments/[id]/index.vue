@@ -117,12 +117,13 @@
                     <span class="hidden sm:inline">Restart</span>
                   </OuiButton>
                   <OuiButton
-                    v-if="hasRunningContainers"
+                    v-if="hasRunningContainers || buildInProgress"
                     variant="solid"
                     color="danger"
                     size="sm"
                     @click="stop"
-                    :disabled="commandBusy || deployment.status === DeploymentStatusEnum.BUILDING || deployment.status === DeploymentStatusEnum.DEPLOYING"
+                    :disabled="commandBusy"
+                    :title="buildInProgress ? 'Cancel the build and stop the deployment' : undefined"
                     class="gap-1.5"
                   >
                     <StopIcon class="h-3.5 w-3.5" />
@@ -573,6 +574,14 @@
       hasStopped,
     };
   });
+
+  // A build can be cancelled at any point by stopping the deployment, also
+  // while it waits for a container that never comes up.
+  const buildInProgress = computed(
+    () =>
+      deployment.value?.status === DeploymentStatusEnum.BUILDING ||
+      deployment.value?.status === DeploymentStatusEnum.DEPLOYING
+  );
 
   const hasRunningContainers = computed(() => {
     // If we have container data, use it; otherwise fall back to deployment status

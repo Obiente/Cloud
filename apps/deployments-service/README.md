@@ -24,6 +24,7 @@ See shared configuration in `docker-compose.yml` for common variables.
 ### Service-Specific Variables
 
 - `PORT` - Service port (default: 3005)
+- `DEPLOYMENT_ROLLOUT_TIMEOUT` - How long a new revision may take to start before the rollout is given up and the deployment marked as failed (default: 15m, 0 disables)
 - `REDIS_URL` - Redis connection URL (for build logs)
 
 ## Endpoints
