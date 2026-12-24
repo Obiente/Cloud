@@ -212,7 +212,7 @@ func (dm *DeploymentManager) CreateDeploymentLocked(ctx context.Context, config 
 				}
 
 				if serviceExists && config.RecoveryOnly {
-					task, waitErr := dm.waitForSwarmServiceConverged(ctx, config.DeploymentID, swarmServiceName)
+					task, waitErr := dm.waitForSwarmServiceConverged(ctx, config.DeploymentID, swarmServiceName, nil)
 					if waitErr != nil {
 						return waitErr
 					}

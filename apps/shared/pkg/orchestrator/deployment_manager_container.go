@@ -2056,7 +2056,9 @@ func (dm *DeploymentManager) createSwarmService(ctx context.Context, config *Dep
 		}
 	}
 
-	convergedTask, err := dm.waitForSwarmServiceConverged(ctx, config.DeploymentID, swarmServiceName)
+	// The service was created above, so every task it has had belongs to this
+	// rollout, including the ones that stopped while it was being inspected.
+	convergedTask, err := dm.waitForSwarmServiceConverged(ctx, config.DeploymentID, swarmServiceName, newSwarmRolloutWatch(swarmServiceName, nil))
 	if err != nil {
 		return "", "", err
 	}
@@ -2347,6 +2349,15 @@ func (dm *DeploymentManager) updateSwarmService(ctx context.Context, config *Dep
 	if err := database.MarkStorageMaterializing(ctx, database.DB, &database.Deployment{}, config.DeploymentID); err != nil {
 		return "", "", err
 	}
+	// Started before the update, so that only tasks of the previous revision
+	// are left out of the count of failed starts. If the tasks cannot be
+	// listed now the update still goes ahead, and the wait starts its own
+	// watch afterwards.
+	rollout, watchErr := watchSwarmRollout(ctx, swarmServiceName)
+	if watchErr != nil {
+		logger.Debug("[DeploymentManager] Could not list the tasks of %s before its update: %v", swarmServiceName, watchErr)
+		rollout = nil
+	}
 	if markMutationAttempted != nil {
 		markMutationAttempted()
 	}
@@ -2366,7 +2377,7 @@ func (dm *DeploymentManager) updateSwarmService(ctx context.Context, config *Dep
 	serviceID = strings.TrimSpace(stdout.String())
 	logger.Info("[DeploymentManager] Updated Swarm service %s (ID: %s) - new tasks will start before old ones stop", swarmServiceName, serviceID)
 
-	task, err := dm.waitForSwarmServiceConverged(ctx, config.DeploymentID, swarmServiceName)
+	task, err := dm.waitForSwarmServiceConverged(ctx, config.DeploymentID, swarmServiceName, rollout)
 	if err != nil {
 		return serviceID, "", err
 	}
@@ -2381,7 +2392,11 @@ func terminalSwarmRolloutFailure(err error) bool {
 	return errors.As(err, &rolloutErr)
 }
 
-func (dm *DeploymentManager) waitForSwarmServiceConverged(ctx context.Context, deploymentID, swarmServiceName string) (*swarmConvergedTask, error) {
+// waitForSwarmServiceConverged waits for a service to reach its running state.
+// rollout is the watch that bounds the wait. The caller starts it before it
+// changes the service, so that every task of the new revision is counted; nil
+// starts one here, for a service that is only being waited on.
+func (dm *DeploymentManager) waitForSwarmServiceConverged(ctx context.Context, deploymentID, swarmServiceName string, rollout *swarmRolloutWatch) (*swarmConvergedTask, error) {
 	policy, err := inspectSwarmServiceRunPolicy(ctx, swarmServiceName)
 	if err != nil {
 		return nil, err
@@ -2394,22 +2409,16 @@ func (dm *DeploymentManager) waitForSwarmServiceConverged(ctx context.Context, d
 	// whose container keeps stopping failed, and a task nothing can schedule
 	// stays pending for good. Both must end the wait: the caller holds the
 	// deployment in its building state until this returns.
-	alreadyEnded, err := inspectEndedSwarmTasks(ctx, swarmServiceName)
-	if err != nil {
-		return nil, err
+	if rollout == nil {
+		rollout, err = watchSwarmRollout(ctx, swarmServiceName)
+		if err != nil {
+			return nil, err
+		}
 	}
-	startFailures := newSwarmStartFailureWatch(alreadyEnded)
-	started := time.Now()
-	timeout := swarmRolloutTimeout()
 	rollbackDiagnostics := ""
 	for {
-		if timeout > 0 && time.Since(started) > timeout {
-			return nil, &SwarmRolloutError{
-				ServiceName: swarmServiceName,
-				State:       "timeout",
-				Message:     fmt.Sprintf("the service was still not running %s after the rollout began", timeout),
-				Diagnostics: dm.collectSwarmRolloutDiagnostics(ctx, deploymentID, swarmServiceName),
-			}
+		if givenUp := dm.swarmRolloutGivenUp(ctx, deploymentID, rollout, false); givenUp != nil {
+			return nil, givenUp
 		}
 		if policy.global {
 			policy, err = inspectSwarmServiceRunPolicy(ctx, swarmServiceName)
@@ -2455,17 +2464,8 @@ func (dm *DeploymentManager) waitForSwarmServiceConverged(ctx context.Context, d
 				}
 			}
 			if !policy.job && summary.running < requiredRunning {
-				ended, endedErr := inspectEndedSwarmTasks(ctx, swarmServiceName)
-				if endedErr != nil {
-					return nil, endedErr
-				}
-				if failures := startFailures.observe(ended); failures >= swarmRolloutStartFailureLimit {
-					return nil, &SwarmRolloutError{
-						ServiceName: swarmServiceName,
-						State:       "failed",
-						Message:     fmt.Sprintf("the container stopped %d times shortly after starting and never stayed up", failures),
-						Diagnostics: dm.collectSwarmRolloutDiagnostics(ctx, deploymentID, swarmServiceName),
-					}
+				if givenUp := dm.swarmRolloutGivenUp(ctx, deploymentID, rollout, true); givenUp != nil {
+					return nil, givenUp
 				}
 			}
 		case "rollback_started":
@@ -2854,6 +2854,10 @@ func (dm *DeploymentManager) inspectSwarmStackServiceConverged(ctx context.Conte
 }
 
 func (dm *DeploymentManager) waitForSwarmStackServiceConverged(ctx context.Context, deploymentID, swarmServiceName, ignoredRollbackFingerprint string) error {
+	rollout, countStops, err := watchSwarmStackServiceRollout(ctx, swarmServiceName)
+	if err != nil {
+		return err
+	}
 	for {
 		converged, err := dm.inspectSwarmStackServiceConverged(ctx, deploymentID, swarmServiceName, ignoredRollbackFingerprint)
 		if err != nil {
@@ -2862,10 +2866,28 @@ func (dm *DeploymentManager) waitForSwarmStackServiceConverged(ctx context.Conte
 		if converged {
 			return nil
 		}
+		if givenUp := dm.swarmRolloutGivenUp(ctx, deploymentID, rollout, countStops); givenUp != nil {
+			return givenUp
+		}
 		if err := waitForNextSwarmPoll(ctx); err != nil {
 			return fmt.Errorf("wait for service %s convergence: %w", swarmServiceName, err)
 		}
 	}
+}
+
+// watchSwarmStackServiceRollout starts the watch that bounds the wait for one
+// service of a stack. It also reports whether stopped tasks count against the
+// rollout: the tasks of a job are meant to end.
+func watchSwarmStackServiceRollout(ctx context.Context, swarmServiceName string) (*swarmRolloutWatch, bool, error) {
+	policy, err := inspectSwarmServiceRunPolicy(ctx, swarmServiceName)
+	if err != nil {
+		return nil, false, err
+	}
+	rollout, err := watchSwarmRollout(ctx, swarmServiceName)
+	if err != nil {
+		return nil, false, err
+	}
+	return rollout, !policy.job, nil
 }
 
 func (dm *DeploymentManager) collectSwarmRolloutDiagnostics(ctx context.Context, deploymentID, swarmServiceName string) string {

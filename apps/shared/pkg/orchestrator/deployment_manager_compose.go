@@ -73,10 +73,25 @@ func (dm *DeploymentManager) waitForSwarmStackConverged(ctx context.Context, dep
 			ignoredRollbackFingerprints[serviceName] = afterUpdate
 		}
 	}
+	// A stack whose container keeps stopping, or whose task nothing can
+	// schedule, never converges on its own. Bound the wait for each service
+	// like the wait for a single service.
+	rollouts := make(map[string]*swarmRolloutWatch, len(serviceNames))
+	countStops := make(map[string]bool, len(serviceNames))
+	for _, serviceName := range serviceNames {
+		rollout, count, watchErr := watchSwarmStackServiceRollout(ctx, serviceName)
+		if watchErr != nil {
+			return false, fmt.Errorf("inspect stack service %s before waiting for it: %w", serviceName, watchErr)
+		}
+		rollouts[serviceName], countStops[serviceName] = rollout, count
+	}
 	for {
 		allConverged := true
 		for _, serviceName := range serviceNames {
 			converged, inspectErr := dm.inspectSwarmStackServiceConverged(ctx, deploymentID, serviceName, ignoredRollbackFingerprints[serviceName])
+			if inspectErr == nil && !converged {
+				inspectErr = dm.swarmRolloutGivenUp(ctx, deploymentID, rollouts[serviceName], countStops[serviceName])
+			}
 			if inspectErr != nil {
 				return stackRollbackRestoresVolumePreparation(serviceNames, inspectErr), fmt.Errorf("wait for stack service %s: %w", serviceName, inspectErr)
 			}

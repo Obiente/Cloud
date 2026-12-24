@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,9 @@ func TestSwarmRolloutTimeoutCanBeConfigured(t *testing.T) {
 // Swarm service whose container stops right after every start: one task had
 // already failed before the rollout was watched, and each further look at the
 // task list shows one more.
-func fakeCrashLoopingService(t *testing.T) {
+//
+// It returns a function that reports how often the task list was looked at.
+func fakeCrashLoopingService(t *testing.T) func() int {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("needs a POSIX shell to stand in for docker")
@@ -99,14 +102,26 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() int {
+		t.Helper()
+		looks, err := os.ReadFile(filepath.Join(dir, "looks"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		count, err := strconv.Atoi(strings.TrimSpace(string(looks)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
 }
 
 func TestWaitForSwarmServiceConvergedGivesUpOnAContainerThatKeepsStopping(t *testing.T) {
-	fakeCrashLoopingService(t)
+	looks := fakeCrashLoopingService(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	_, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc")
+	_, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc", nil)
 
 	var rolloutErr *SwarmRolloutError
 	if !errors.As(err, &rolloutErr) {
@@ -118,6 +133,67 @@ func TestWaitForSwarmServiceConvergedGivesUpOnAContainerThatKeepsStopping(t *tes
 	if rolloutErr.PreviousRevisionRunning {
 		t.Fatal("nothing was running, yet the previous revision is reported as online")
 	}
+	// The task that had stopped before the wait began belongs to an earlier
+	// revision: one look records it, three more see the three failed starts.
+	if got := looks(); got != 4 {
+		t.Fatalf("gave up after %d looks at the task list, want 4", got)
+	}
+}
+
+func TestWaitForSwarmServiceConvergedCountsEveryStopOfANewService(t *testing.T) {
+	looks := fakeCrashLoopingService(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	// A service that was just created has no earlier revision, so the task
+	// that stopped before the wait began is a failed start of this rollout.
+	_, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc", newSwarmRolloutWatch("svc", nil))
+
+	var rolloutErr *SwarmRolloutError
+	if !errors.As(err, &rolloutErr) || rolloutErr.State != "failed" {
+		t.Fatalf("expected the rollout to be given up, got %v", err)
+	}
+	if got := looks(); got != 3 {
+		t.Fatalf("gave up after %d looks at the task list, want 3", got)
+	}
+}
+
+func TestWaitForSwarmStackServiceConvergedGivesUpOnAContainerThatKeepsStopping(t *testing.T) {
+	fakeCrashLoopingService(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	err := (&DeploymentManager{}).waitForSwarmStackServiceConverged(ctx, "deploy-test", "svc", "")
+
+	var rolloutErr *SwarmRolloutError
+	if !errors.As(err, &rolloutErr) || rolloutErr.State != "failed" || !strings.Contains(rolloutErr.Message, "stopped 3 times") {
+		t.Fatalf("expected the stack service rollout to be given up, got %v", err)
+	}
+}
+
+func TestWaitForSwarmStackServiceConvergedGivesUpAfterTheRolloutTimeout(t *testing.T) {
+	fakeCrashLoopingService(t)
+	t.Setenv(swarmRolloutTimeoutEnv, "1s")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	err := (&DeploymentManager{}).waitForSwarmStackServiceConverged(ctx, "deploy-test", "svc", "")
+
+	var rolloutErr *SwarmRolloutError
+	if !errors.As(err, &rolloutErr) || rolloutErr.State != "timeout" {
+		t.Fatalf("expected the stack service rollout to time out, got %v", err)
+	}
+}
+
+func TestSwarmRolloutWatchLeavesTheStoppedTasksOfAJobAlone(t *testing.T) {
+	fakeCrashLoopingService(t)
+	watch := newSwarmRolloutWatch("svc", nil)
+	for i := 0; i < swarmRolloutStartFailureLimit+2; i++ {
+		state, _, err := watch.giveUp(context.Background(), false)
+		if err != nil || state != "" {
+			t.Fatalf("a rollout whose stopped tasks do not count was given up: state %q, error %v", state, err)
+		}
+	}
 }
 
 func TestWaitForSwarmServiceConvergedGivesUpAfterTheRolloutTimeout(t *testing.T) {
@@ -126,7 +202,7 @@ func TestWaitForSwarmServiceConvergedGivesUpAfterTheRolloutTimeout(t *testing.T)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	_, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc")
+	_, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc", nil)
 
 	var rolloutErr *SwarmRolloutError
 	if !errors.As(err, &rolloutErr) || rolloutErr.State != "timeout" {

@@ -274,15 +274,19 @@ func (s *Service) cancelDeploymentBuildWithin(deploymentID string, wait time.Dur
 // A build left running would hold the deployment in its building state, keep
 // a new build from starting and bring the runtime back once it finishes.
 //
+// The cancellation it records also keeps a new build from being accepted. The
+// caller holds that gate until the stop is complete and then releases it with
+// clearDeploymentBuildCancellationAfterAbort: a redeploy accepted while the
+// runtime is still being removed would have its rollout stopped, or its status
+// overwritten, by that stop.
+//
 // The build owner may need longer than this call waits to let go, for example
 // while a build step is being killed. The cancellation stays recorded until it
-// does, so the build cannot deploy, and the marker is cleared afterwards so
-// the next build can start.
+// does, so the build cannot deploy.
 func (s *Service) stopDeploymentBuild(deploymentID string) {
 	if err := s.cancelDeploymentBuildWithin(deploymentID, stopBuildCancellationWait); err != nil {
 		logger.Warn("[StopDeployment] Build of %s has not confirmed its cancellation yet: %v", deploymentID, err)
 	}
-	s.clearDeploymentBuildCancellationAfterAbort(deploymentID)
 
 	// The cancelled build can no longer record how it ended. Take the
 	// deployment out of its building state here, so it is not left there if
