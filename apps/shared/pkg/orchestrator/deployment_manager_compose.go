@@ -88,7 +88,7 @@ func (dm *DeploymentManager) waitForSwarmStackConverged(ctx context.Context, dep
 	for {
 		allConverged := true
 		for _, serviceName := range serviceNames {
-			converged, inspectErr := dm.inspectSwarmStackServiceConverged(ctx, deploymentID, serviceName, ignoredRollbackFingerprints[serviceName])
+			converged, inspectErr := dm.inspectSwarmStackServiceWithinRollout(ctx, deploymentID, serviceName, ignoredRollbackFingerprints[serviceName], rollouts[serviceName])
 			if inspectErr == nil && !converged {
 				inspectErr = dm.swarmRolloutGivenUp(ctx, deploymentID, rollouts[serviceName], countStops[serviceName])
 			}

@@ -60,6 +60,65 @@ func TestSwarmRolloutTimeoutCanBeConfigured(t *testing.T) {
 	}
 }
 
+// putFakeDockerOnPath makes script the docker command for the rest of the test.
+func putFakeDockerOnPath(t *testing.T, dir, script string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell to stand in for docker")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// fakeRunningService puts a docker command on PATH that answers like a Swarm
+// service whose one task is running.
+func fakeRunningService(t *testing.T) {
+	t.Helper()
+	putFakeDockerOnPath(t, t.TempDir(), `#!/bin/sh
+case "$*" in
+  *"{{json .}}"*)
+    echo '{"Spec":{"Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"RestartPolicy":{"Condition":"any","Delay":30000000000}}}}' ;;
+  "service inspect"*)
+    printf 'svc1\t\n' ;;
+  "service ps svc --format {{.ID}}"*)
+    printf 'cur\tRunning 5 seconds ago\tRunning\t\n' ;;
+  "inspect cur"*)
+    printf 'svc1\tcontainer1\n' ;;
+  *) echo "unexpected docker call: $*" >&2; exit 1 ;;
+esac
+`)
+}
+
+// fakeServiceOutOfRestarts puts a docker command on PATH that answers like a
+// Swarm service that has used up its restarts within the restart window, and
+// that waits an hour between restarts. Whether such a failure is final can
+// only be told by looking again after that hour.
+func fakeServiceOutOfRestarts(t *testing.T) {
+	t.Helper()
+	putFakeDockerOnPath(t, t.TempDir(), `#!/bin/sh
+case "$*" in
+  *"{{json .}}"*)
+    echo '{"Spec":{"Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"RestartPolicy":{"Condition":"on-failure","Delay":3600000000000,"MaxAttempts":1,"Window":60000000000}}}}' ;;
+  "service inspect"*)
+    printf 'svc1\t\n' ;;
+  "service ps svc --no-trunc --format {{.ID}}"*"{{.Name}}"*)
+    printf 'new2\tsvc.1\timage\tFailed 5 seconds ago\t"task: non-zero exit (1)"\n' ;;
+  "service ps svc --no-trunc --format {{.ID}}"*)
+    printf 'new2\tFailed 5 seconds ago\tShutdown\t"task: non-zero exit (1)"\n'
+    printf 'new1\tFailed 9 seconds ago\tShutdown\t"task: non-zero exit (1)"\n' ;;
+  "service ps svc --format {{.ID}}"*)
+    printf 'new2\tFailed 5 seconds ago\tShutdown\t"task: non-zero exit (1)"\n' ;;
+  "service ps svc --no-trunc --format {{.Name}}"*)
+    printf 'svc.1\tFailed 5 seconds ago\tShutdown\t"task: non-zero exit (1)"\n'
+    printf ' \\_ svc.1\tFailed 9 seconds ago\tShutdown\t"task: non-zero exit (1)"\n' ;;
+  "service logs"*) ;;
+  *) echo "unexpected docker call: $*" >&2; exit 1 ;;
+esac
+`)
+}
+
 // fakeCrashLoopingService puts a docker command on PATH that answers like a
 // Swarm service whose container stops right after every start: one task had
 // already failed before the rollout was watched, and each further look at the
@@ -68,9 +127,6 @@ func TestSwarmRolloutTimeoutCanBeConfigured(t *testing.T) {
 // It returns a function that reports how often the task list was looked at.
 func fakeCrashLoopingService(t *testing.T) func() int {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("needs a POSIX shell to stand in for docker")
-	}
 	dir := t.TempDir()
 	script := `#!/bin/sh
 case "$*" in
@@ -98,10 +154,7 @@ case "$*" in
   *) echo "unexpected docker call: $*" >&2; exit 1 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	putFakeDockerOnPath(t, dir, script)
 	return func() int {
 		t.Helper()
 		looks, err := os.ReadFile(filepath.Join(dir, "looks"))
@@ -207,5 +260,55 @@ func TestWaitForSwarmServiceConvergedGivesUpAfterTheRolloutTimeout(t *testing.T)
 	var rolloutErr *SwarmRolloutError
 	if !errors.As(err, &rolloutErr) || rolloutErr.State != "timeout" {
 		t.Fatalf("expected the rollout to time out, got %v", err)
+	}
+}
+
+func TestWaitForSwarmServiceConvergedLooksAtTheServiceBeforeItGivesUp(t *testing.T) {
+	fakeRunningService(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	// The time allowed for the rollout has long passed, as after an update
+	// command that was slow to return, but the service is up.
+	spent := &swarmRolloutWatch{
+		serviceName: "svc",
+		started:     time.Now().Add(-time.Hour),
+		timeout:     time.Second,
+		stops:       newSwarmStartFailureWatch(nil),
+	}
+	task, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc", spent)
+
+	if err != nil {
+		t.Fatalf("a running service was not accepted: %v", err)
+	}
+	if task == nil || task.ContainerID != "container1" {
+		t.Fatalf("unexpected running task: %+v", task)
+	}
+}
+
+func TestRolloutTimeoutIsNotOutlastedByALongRestartDelay(t *testing.T) {
+	waits := map[string]func(context.Context) error{
+		"service": func(ctx context.Context) error {
+			_, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc", nil)
+			return err
+		},
+		"stack service": func(ctx context.Context) error {
+			return (&DeploymentManager{}).waitForSwarmStackServiceConverged(ctx, "deploy-test", "svc", "")
+		},
+	}
+	for name, wait := range waits {
+		t.Run(name, func(t *testing.T) {
+			fakeServiceOutOfRestarts(t)
+			t.Setenv(swarmRolloutTimeoutEnv, "2s")
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			err := wait(ctx)
+
+			var rolloutErr *SwarmRolloutError
+			if !errors.As(err, &rolloutErr) || rolloutErr.State != "timeout" {
+				t.Fatalf("expected the rollout to time out, got %v", err)
+			}
+		})
 	}
 }
