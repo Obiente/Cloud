@@ -84,6 +84,8 @@ case "$*" in
     printf 'svc1\t\n' ;;
   "service ps svc --format {{.ID}}"*)
     printf 'cur\tRunning 5 seconds ago\tRunning\t\n' ;;
+  "service ps svc --no-trunc --format {{.Name}}"*)
+    printf 'svc.1\tRunning 5 seconds ago\tRunning\t\n' ;;
   "inspect cur"*)
     printf 'svc1\tcontainer1\n' ;;
   *) echo "unexpected docker call: $*" >&2; exit 1 ;;
@@ -263,20 +265,23 @@ func TestWaitForSwarmServiceConvergedGivesUpAfterTheRolloutTimeout(t *testing.T)
 	}
 }
 
-func TestWaitForSwarmServiceConvergedLooksAtTheServiceBeforeItGivesUp(t *testing.T) {
-	fakeRunningService(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-
-	// The time allowed for the rollout has long passed, as after an update
-	// command that was slow to return, but the service is up.
-	spent := &swarmRolloutWatch{
+// spentSwarmRolloutWatch is a watch whose time ran out long ago, as after a
+// step before the wait that was slow to return.
+func spentSwarmRolloutWatch() *swarmRolloutWatch {
+	return &swarmRolloutWatch{
 		serviceName: "svc",
 		started:     time.Now().Add(-time.Hour),
 		timeout:     time.Second,
 		stops:       newSwarmStartFailureWatch(nil),
 	}
-	task, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc", spent)
+}
+
+func TestWaitForSwarmServiceConvergedLooksAtTheServiceBeforeItGivesUp(t *testing.T) {
+	fakeRunningService(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	task, err := (&DeploymentManager{}).waitForSwarmServiceConverged(ctx, "deploy-test", "svc", spentSwarmRolloutWatch())
 
 	if err != nil {
 		t.Fatalf("a running service was not accepted: %v", err)
@@ -311,4 +316,25 @@ func TestRolloutTimeoutIsNotOutlastedByALongRestartDelay(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStackServiceIsInspectedEvenAfterItsRolloutRanOutOfTime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Run("a running service has converged", func(t *testing.T) {
+		fakeRunningService(t)
+		converged, err := (&DeploymentManager{}).inspectSwarmStackServiceConverged(ctx, "deploy-test", "svc", "", spentSwarmRolloutWatch())
+		if err != nil || !converged {
+			t.Fatalf("a running service was not accepted: converged %v, error %v", converged, err)
+		}
+	})
+
+	t.Run("a failure that cannot be confirmed in time is left to the timeout", func(t *testing.T) {
+		fakeServiceOutOfRestarts(t)
+		converged, err := (&DeploymentManager{}).inspectSwarmStackServiceConverged(ctx, "deploy-test", "svc", "", spentSwarmRolloutWatch())
+		if err != nil || converged {
+			t.Fatalf("converged %v, error %v; want a service that has not converged and no error", converged, err)
+		}
+	})
 }

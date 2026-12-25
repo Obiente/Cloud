@@ -157,7 +157,7 @@ func (w *swarmRolloutWatch) giveUp(ctx context.Context, countStops bool) (state,
 // bound limits ctx to the time the rollout has left, for a step that could
 // otherwise outlast it.
 func (w *swarmRolloutWatch) bound(ctx context.Context) (context.Context, context.CancelFunc) {
-	if w.timeout <= 0 {
+	if w == nil || w.timeout <= 0 {
 		return context.WithCancel(ctx)
 	}
 	return context.WithDeadline(ctx, w.started.Add(w.timeout))

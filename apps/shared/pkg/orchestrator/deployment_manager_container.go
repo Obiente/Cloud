@@ -2798,7 +2798,13 @@ func successfulSwarmTaskCount(policy swarmServiceRunPolicy, summary swarmTaskSum
 	return summary.running
 }
 
-func (dm *DeploymentManager) inspectSwarmStackServiceConverged(ctx context.Context, deploymentID, swarmServiceName, ignoredRollbackFingerprint string) (bool, error) {
+// inspectSwarmStackServiceConverged reports whether a service of a stack has
+// reached its desired state. rollout, when given, limits only the wait that
+// confirms a failure is final: that wait can take as long as the restart delay
+// of the service. The state of the service itself is always read, so a service
+// that is up is reported as converged even when its rollout has run out of
+// time.
+func (dm *DeploymentManager) inspectSwarmStackServiceConverged(ctx context.Context, deploymentID, swarmServiceName, ignoredRollbackFingerprint string, rollout *swarmRolloutWatch) (bool, error) {
 	policy, err := inspectSwarmServiceRunPolicy(ctx, swarmServiceName)
 	if err != nil {
 		return false, err
@@ -2841,7 +2847,15 @@ func (dm *DeploymentManager) inspectSwarmStackServiceConverged(ctx context.Conte
 	}
 	terminalFailure := false
 	if summary.failed && !summary.progressing {
-		terminalFailure, err = confirmSwarmTaskFailureTerminal(ctx, swarmServiceName, policy, summary)
+		confirmCtx, stopConfirming := rollout.bound(ctx)
+		terminalFailure, err = confirmSwarmTaskFailureTerminal(confirmCtx, swarmServiceName, policy, summary)
+		ranOut := rollout.ranOut(ctx, confirmCtx)
+		stopConfirming()
+		if ranOut {
+			// Not confirmed in the time the rollout had left: the caller
+			// gives the rollout up as timed out.
+			terminalFailure, err = false, nil
+		}
 		if err != nil {
 			return false, err
 		}
@@ -2871,7 +2885,7 @@ func (dm *DeploymentManager) waitForSwarmStackServiceConverged(ctx context.Conte
 		return err
 	}
 	for {
-		converged, err := dm.inspectSwarmStackServiceWithinRollout(ctx, deploymentID, swarmServiceName, ignoredRollbackFingerprint, rollout)
+		converged, err := dm.inspectSwarmStackServiceConverged(ctx, deploymentID, swarmServiceName, ignoredRollbackFingerprint, rollout)
 		if err != nil {
 			return err
 		}
@@ -2885,21 +2899,6 @@ func (dm *DeploymentManager) waitForSwarmStackServiceConverged(ctx context.Conte
 			return fmt.Errorf("wait for service %s convergence: %w", swarmServiceName, err)
 		}
 	}
-}
-
-// inspectSwarmStackServiceWithinRollout inspects a service of a stack without
-// outlasting its rollout. Confirming that a failure is final can wait as long
-// as the restart delay of the service; when the rollout runs out of time in
-// the meantime the service is reported as not converged, and the caller gives
-// the rollout up as timed out.
-func (dm *DeploymentManager) inspectSwarmStackServiceWithinRollout(ctx context.Context, deploymentID, swarmServiceName, ignoredRollbackFingerprint string, rollout *swarmRolloutWatch) (bool, error) {
-	inspectCtx, stopInspecting := rollout.bound(ctx)
-	defer stopInspecting()
-	converged, err := dm.inspectSwarmStackServiceConverged(inspectCtx, deploymentID, swarmServiceName, ignoredRollbackFingerprint)
-	if err != nil && !terminalSwarmRolloutFailure(err) && rollout.ranOut(ctx, inspectCtx) {
-		return false, nil
-	}
-	return converged, err
 }
 
 // watchSwarmStackServiceRollout starts the watch that bounds the wait for one
