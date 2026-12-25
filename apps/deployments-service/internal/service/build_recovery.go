@@ -132,6 +132,7 @@ func (s *Service) recoverAbandonedBuilds(parent context.Context, watch *abandone
 // claim a deployment, so a build that is just starting is never overwritten.
 func (s *Service) failAbandonedBuild(ctx context.Context, deploymentID string) (bool, error) {
 	failed := false
+	var openBuilds []database.BuildHistory
 	err := withDistributedLock(ctx, "deployment-build:"+deploymentID, func() error {
 		var control database.DeploymentBuildControl
 		err := database.DB.WithContext(ctx).Where("deployment_id = ?", deploymentID).First(&control).Error
@@ -148,6 +149,17 @@ func (s *Service) failAbandonedBuild(ctx context.Context, deploymentID string) (
 			return result.Error
 		}
 		failed = result.RowsAffected == 1
+		if !failed {
+			return nil
+		}
+		// The build records the lost build left open are picked out here, under
+		// the lock: once it is released a new build can claim the deployment
+		// and open a record of its own, which must not be closed.
+		if err := database.DB.WithContext(ctx).Select("id", "started_at").
+			Where("deployment_id = ? AND status IN ?", deploymentID, []int32{int32(deploymentsv1.BuildStatus_BUILD_PENDING), int32(deploymentsv1.BuildStatus_BUILD_BUILDING)}).
+			Find(&openBuilds).Error; err != nil {
+			logger.Warn("[Deployments] Failed to find the open build records of %s: %v", deploymentID, err)
+		}
 		return nil
 	})
 	if err != nil || !failed {
@@ -157,15 +169,8 @@ func (s *Service) failAbandonedBuild(ctx context.Context, deploymentID string) (
 		database.RedisClient.Delete(ctx, "deployment:"+deploymentID)
 	}
 
-	// Close the build records the lost build left open, so the build list does
-	// not keep showing them as running.
-	var openBuilds []database.BuildHistory
-	if err := database.DB.WithContext(ctx).Select("id", "started_at").
-		Where("deployment_id = ? AND status IN ?", deploymentID, []int32{int32(deploymentsv1.BuildStatus_BUILD_PENDING), int32(deploymentsv1.BuildStatus_BUILD_BUILDING)}).
-		Find(&openBuilds).Error; err != nil {
-		logger.Warn("[Deployments] Failed to find the open build records of %s: %v", deploymentID, err)
-		return true, nil
-	}
+	// Close those records, so the build list does not keep showing them as
+	// running.
 	message := abandonedBuildMessage
 	for i := range openBuilds {
 		buildTime := int32(time.Since(openBuilds[i].StartedAt).Seconds())

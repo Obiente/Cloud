@@ -1262,6 +1262,8 @@ func (s *Service) StopDeployment(ctx context.Context, req *connect.Request[deplo
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("save deployment intent: %w", err))
 	}
 	s.stopDeploymentBuild(deploymentID)
+	// New builds stay refused until this stop has finished, however it ends.
+	defer s.clearDeploymentBuildCancellationAfterAbort(deploymentID)
 
 	shouldForward, targetNodeID, err := s.getDeploymentForwardTarget(ctx, deploymentID)
 	if err != nil {

@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -100,4 +101,85 @@ func (w *swarmStartFailureWatch) observe(ended []string) int {
 		}
 	}
 	return len(w.stopped)
+}
+
+// swarmRolloutWatch bounds how long the rollout of one service is waited for.
+type swarmRolloutWatch struct {
+	serviceName string
+	started     time.Time
+	timeout     time.Duration
+	stops       *swarmStartFailureWatch
+}
+
+// newSwarmRolloutWatch starts a watch. alreadyEnded names the tasks of an
+// earlier revision that had stopped before this rollout; a service that was
+// just created has none.
+func newSwarmRolloutWatch(serviceName string, alreadyEnded []string) *swarmRolloutWatch {
+	return &swarmRolloutWatch{
+		serviceName: serviceName,
+		started:     time.Now(),
+		timeout:     swarmRolloutTimeout(),
+		stops:       newSwarmStartFailureWatch(alreadyEnded),
+	}
+}
+
+// watchSwarmRollout starts a watch on a service that may have run before: the
+// tasks that have stopped so far are left out of the count.
+func watchSwarmRollout(ctx context.Context, serviceName string) (*swarmRolloutWatch, error) {
+	alreadyEnded, err := inspectEndedSwarmTasks(ctx, serviceName)
+	if err != nil {
+		return nil, err
+	}
+	return newSwarmRolloutWatch(serviceName, alreadyEnded), nil
+}
+
+// giveUp reports whether a rollout that has not reached its running state
+// should no longer be waited for, as the state and message of the failure. An
+// empty state means keep waiting. countStops is false while stopped tasks say
+// nothing about the rollout, as for a job, whose tasks are meant to end.
+func (w *swarmRolloutWatch) giveUp(ctx context.Context, countStops bool) (state, message string, err error) {
+	if w.timeout > 0 && time.Since(w.started) >= w.timeout {
+		return "timeout", fmt.Sprintf("the service was still not running %s after the rollout began", w.timeout), nil
+	}
+	if !countStops {
+		return "", "", nil
+	}
+	ended, err := inspectEndedSwarmTasks(ctx, w.serviceName)
+	if err != nil {
+		return "", "", err
+	}
+	if stops := w.stops.observe(ended); stops >= swarmRolloutStartFailureLimit {
+		return "failed", fmt.Sprintf("the container stopped %d times shortly after starting and never stayed up", stops), nil
+	}
+	return "", "", nil
+}
+
+// bound limits ctx to the time the rollout has left, for a step that could
+// otherwise outlast it.
+func (w *swarmRolloutWatch) bound(ctx context.Context) (context.Context, context.CancelFunc) {
+	if w == nil || w.timeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, w.started.Add(w.timeout))
+}
+
+// ranOut reports whether a step run under bound was cut short because the
+// rollout ran out of time, and not because the caller stopped waiting.
+func (w *swarmRolloutWatch) ranOut(ctx, bounded context.Context) bool {
+	return ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded)
+}
+
+// swarmRolloutGivenUp returns the error that ends the wait for a rollout, or
+// nil to keep waiting.
+func (dm *DeploymentManager) swarmRolloutGivenUp(ctx context.Context, deploymentID string, watch *swarmRolloutWatch, countStops bool) error {
+	state, message, err := watch.giveUp(ctx, countStops)
+	if err != nil || state == "" {
+		return err
+	}
+	return &SwarmRolloutError{
+		ServiceName: watch.serviceName,
+		State:       state,
+		Message:     message,
+		Diagnostics: dm.collectSwarmRolloutDiagnostics(ctx, deploymentID, watch.serviceName),
+	}
 }
